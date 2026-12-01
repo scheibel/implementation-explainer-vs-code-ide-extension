@@ -1,0 +1,27 @@
+{
+  "name": "implementation-explainer-vs-code-ide-extension",
+  "displayName": "Implementation Explainer",
+  "description": "An Explorer view and live editor diagnostics for Implementation Explainer.",
+  "version": "0.1.0",
+  "publisher": "local-dev",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/scheibel/implementation-explainer-vs-code-ide-extension.git"
+  },
+  "engines": {
+    "vscode": "^1.106.0"
+  },
+  "main": "./src/extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "views": {
+      "explorer": [
+        {
+          "id": "implementationExplainer.explorer",
+          "name": "Implementation Explainer"
+        }
+      ]
+    }
+  }
+}
