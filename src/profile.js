@@ -1,12 +1,16 @@
 const levels = ['novice', 'experienced', 'expert'];
 const subjectDefaults = { languages: 'programmingLanguages', technologies: 'projectTechnologies' };
-const expertiseFields = [
-  ['programmingLanguages', 'Programming languages (default)'],
-  ['programmingTheory', 'Programming theory'],
-  ['domainKnowledge', 'Domain knowledge'],
-  ['projectTechnologies', 'Project-specific technologies (default)']
-].map(([key, label]) => ({ key, label, options: levels, initial: 'experienced' }));
-const expertiseAreas = expertiseFields.map(field => field.key);
+const expertiseAreaLabels = {
+  programmingLanguages: 'Programming languages',
+  programmingTheory: 'Programming theory',
+  domainKnowledge: 'Domain knowledge',
+  projectTechnologies: 'Project-specific technologies'
+};
+const expertiseAreas = Object.keys(expertiseAreaLabels);
+const expertiseFields = Object.entries(expertiseAreaLabels).map(([key, label]) => ({
+  key, label: Object.values(subjectDefaults).includes(key) ? label + ' (default)' : label,
+  options: levels, initial: 'experienced'
+}));
 
 const fields = {
   expertise: expertiseFields,
@@ -132,4 +136,4 @@ function createProfileStore(workspaceState, expertiseChanged = () => {}) {
   };
 }
 
-module.exports = { fields, expertiseAreas, subjectDefaults, subjectField, findField, accepts, readProfile, explanationProfile, readerLevel, createProfileStore };
+module.exports = { fields, expertiseAreas, expertiseAreaLabels, subjectDefaults, subjectField, findField, accepts, readProfile, explanationProfile, readerLevel, createProfileStore };

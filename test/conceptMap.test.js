@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { buildReport } = require('../src/conceptReport');
-const { layoutMap, mapLocationCommand } = require('../src/conceptMap');
+const { layoutMap, renderMap, mapLocationCommand } = require('../src/conceptMap');
 const { registerConceptEditor } = require('../src/conceptEditor');
 const { createProfileStore } = require('../src/profile');
 
@@ -9,6 +9,34 @@ const anchor = (line, quote) => ({ line, quote, occurrence: 0 });
 const range = (line, start = 0, end = 5) => ({ start: { line, character: start }, end: { line, character: end } });
 const concept = (id, line) => ({ id, name: id, category: 'computing', level: 2, expertiseArea: 'programmingTheory',
   subject: null, instances: [{ range: range(line) }] });
+
+function mapTargets(html) {
+  return [...html.matchAll(/href="command:implementationExplainer\.mapLocation\?([^"]+)"/g)]
+    .map(match => JSON.parse(decodeURIComponent(match[1]))[0]);
+}
+
+test('the hierarchy groups each concept by its reported expertise area, including concepts without relationships', () => {
+  const item = (id, line, expertiseArea) => ({ ...concept(id, line), expertiseArea });
+  const report = { path: 'example.js', documentUri: 'file:///example.js', documentVersion: 5, relations: [], concepts: [
+    item('react', 1, 'projectTechnologies'), item('closure', 3, 'programmingLanguages'),
+    item('valuation', 0, 'domainKnowledge'), item('memoization', 3, 'programmingTheory'),
+    item('old', 6, null), item('binding', 1, 'programmingLanguages'), item('unknown', 5, 'unknown-area'),
+    item('arrow', 3, 'programmingLanguages')
+  ] };
+  const html = renderMap(report);
+  const branches = [...html.matchAll(/<details class="area" open><summary>([^<]+)<\/summary><ul>(.*?)<\/ul><\/details>/gs)];
+  assert.deepEqual(branches.map(([, title, list]) => [title, mapTargets(list).map(link => link.id)]), [
+    ['Programming languages (3)', ['binding', 'arrow', 'closure']],
+    ['Programming theory (1)', ['memoization']],
+    ['Domain knowledge (1)', ['valuation']],
+    ['Project-specific technologies (1)', ['react']],
+    ['Unassigned (2)', ['unknown', 'old']]
+  ]);
+  assert.doesNotMatch(html, /type="radio"/);
+  assert.ok(mapTargets(html).every(link => link.uri === report.documentUri && link.version === 5));
+  const sparse = renderMap({ ...report, concepts: [report.concepts[0]] });
+  assert.doesNotMatch(sparse, /Programming languages|Domain knowledge|Unassigned/);
+});
 
 test('relations require verified endpoints and an exact quote, and duplicates merge across discovery passes', async () => {
   const edge = { targetId: 'target', label: 'supplies input for', evidence: anchor(1, 'run(value)') };
@@ -130,15 +158,18 @@ test('discovery count opens a local map, node links reveal the first instance, a
   assert.deepEqual(f.view.webview.options, { enableScripts: false, enableCommandUris: [mapLocationCommand], localResourceRoots: [] });
   const html = f.view.webview.html;
   assert.match(html, /A &lt;value&gt;/);
-  const links = [...html.matchAll(/href="command:implementationExplainer\.mapLocation\?([^"]+)"/g)]
-    .map(match => JSON.parse(decodeURIComponent(match[1]))[0]);
-  assert.equal(links.length, 3);
+  assert.match(html, /name="layout" checked>Expertise areas/);
+  const [hierarchy, relationships] = html.split('<section class="relations"');
+  const links = mapTargets(hierarchy);
+  assert.deepEqual(links.map(link => link.id), ['a', 'b']);
+  const graphLinks = mapTargets(relationships);
+  assert.deepEqual(graphLinks.filter(link => link.id), links);
   const click = f.commands.get(mapLocationCommand);
   await click(links.find(link => link.id === 'a'));
   assert.deepEqual(f.selections[0].start, range(1).start);
   assert.deepEqual(f.executed.at(-1), ['implementationExplainer.explain',
     { uri: f.report.documentUri, version: 3, id: 'a', span: '1,0,1,5' }]);
-  await click(links.find(link => link.from));
+  await click(graphLinks.find(link => link.from));
   assert.deepEqual(f.selections[1].start, range(2).start);
   assert.equal(f.executed.filter(([id]) => id.endsWith('.explain')).length, 1);
   f.document.version++;
