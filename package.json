@@ -20,6 +20,17 @@
     "onStartupFinished"
   ],
   "contributes": {
+    "configuration": {
+      "title": "Implementation Explainer",
+      "properties": {
+        "implementationExplainer.demoMode": {
+          "type": "boolean",
+          "default": false,
+          "scope": "window",
+          "description": "Save discovery results and explanations in workspace storage for reuse across demo sessions. Explanations are cached separately for each expertise profile."
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         { "id": "implementation-explainer-profile", "title": "Explainer Profile", "icon": "media/explanation.svg" }
@@ -50,7 +61,8 @@
         { "id": "implementationExplainer.profile", "name": "Explainer Profile", "type": "webview" }
       ],
       "implementation-explainer": [
-        { "id": "implementationExplainer.explanation", "name": "Explanation", "type": "webview" }
+        { "id": "implementationExplainer.explanation", "name": "Explanation", "type": "webview" },
+        { "id": "implementationExplainer.fileMap", "name": "File Concept Map", "type": "webview", "visibility": "collapsed" }
       ],
       "explorer": [
         {
@@ -61,6 +73,8 @@
     }
   },
   "dependencies": {
-    "@ast-grep/cli": "0.51.3"
+    "@ast-grep/cli": "0.51.3",
+    "picomatch": "4.0.7",
+    "smol-toml": "1.9.1"
   }
 }

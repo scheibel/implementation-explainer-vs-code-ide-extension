@@ -77,10 +77,16 @@ const style = `
     display: flex; align-items: center; padding: 0 .65rem; background: var(--vscode-editor-background);
     border: 1px solid var(--vscode-descriptionForeground); border-radius: 4px; text-decoration: none; }
   .node span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .node small { margin-left: auto; padding-left: .4rem; color: var(--vscode-descriptionForeground); }
+  .node small { margin-left: auto; padding-left: .4rem; flex-shrink: 0; color: var(--vscode-descriptionForeground); }
   a { color: var(--vscode-textLink-foreground); } a:hover { text-decoration: underline; }
   a:focus-visible { outline: 2px solid var(--vscode-focusBorder); } li { margin: .4rem 0; }
-  summary { cursor: pointer; } `;
+  summary { cursor: pointer; }
+  @media (max-width: 400px) {
+    .node { padding: 0 .35rem; }
+    .node span { white-space: normal; overflow-wrap: anywhere; display: -webkit-box;
+      -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.15; }
+    ul { padding-inline-start: 1.25rem; overflow-wrap: anywhere; }
+  } `;
 
 function renderMap(report, message) {
   let content = '<p role="status">' + escapeText(message ?? '') + '</p>';

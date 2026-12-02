@@ -11,10 +11,11 @@ This repository contains a desktop VS Code extension written in CommonJS JavaScr
 | [src/terra.js](src/terra.js) | Own the model ID, concept catalog, prompts, and strict response schemas. Discovery returns metadata and evidence. The on-demand call returns teaching prose, optional structured visuals, and links by verified concept ID. |
 | [src/conceptReport.js](src/conceptReport.js) | Filter source files, run ast-grep on the buffer, locate exact quotes, normalize ranges, group occurrences, verify relationship anchors, and measure coverage. The model response becomes a linter report here. |
 | [src/explanations.js](src/explanations.js) and [src/explanationView.js](src/explanationView.js) | Resolve gutter links and keyboard selections against the current report, manage pending requests, and render snippets, tables, flow diagrams, and related links in the Secondary Side Bar. Breadcrumbs retain the exact targets and completed explanations along the current path. |
-| [src/conceptGutter.js](src/conceptGutter.js) | Maintain one collapsed, read-only VS Code comment thread per marked line. Clicking its gutter icon reveals links to verified occurrences. |
-| [src/conceptEditor.js](src/conceptEditor.js) and [src/conceptMap.js](src/conceptMap.js) | Display discovery status, resolve line and map selections against the current report, and lay out the file map. Map navigation uses a single allowlisted command in a script-free webview. |
+| [src/conceptGutter.js](src/conceptGutter.js) | Compute the largest local concept-to-reader level gap per occurrence start line. Paint a colored gutter decoration and maintain the adjacent clickable thread for nonnegative gaps. Repaint on saved expertise changes and when an editor split becomes visible. |
+| [src/conceptEditor.js](src/conceptEditor.js) and [src/conceptMap.js](src/conceptMap.js) | Display discovery status, resolve line and map selections against the current report, and render the active file’s map in the Secondary Side Bar. Map navigation uses a single allowlisted command in a script-free webview. |
 | [src/profile.js](src/profile.js) and [src/profileView.js](src/profileView.js) | Define request defaults, validate and persist workspace-local preferences, and render the script-free **Explainer Profile** form in the Primary Side Bar. |
-| [src/sessionCache.js](src/sessionCache.js) | Build snapshot keys from URI, language, and a content hash, and bound the session caches. |
+| [src/profileScan.js](src/profileScan.js) | Identify workspace languages from file associations and technologies from tool files and dependency manifests. Only the explicit profile scan action runs this search. |
+| [src/sessionCache.js](src/sessionCache.js) and [src/demoCache.js](src/demoCache.js) | Build snapshot keys, bound the session caches, and optionally persist results for demo replay in VS Code workspace storage. Bump the demo cache format when changing a prompt, output schema, or report matching semantics. |
 
 ## Contracts to preserve
 
@@ -27,7 +28,8 @@ This repository contains a desktop VS Code extension written in CommonJS JavaScr
 
 Use Node.js 20.3 or later and desktop VS Code 1.106 or later. Run `npm ci` to install the platform-specific ast-grep binary, then `npm test` to run the Node test suite. The extension runs directly from its JavaScript entry point.
 
-- Profile tests cover form actions, validation, workspace persistence, and recovery after a failed save. [Profile tests](test/profile.test.js)
+- Profile tests cover form actions, validation, workspace persistence, and rating inheritance across rescans. Scanner tests exercise custom DSLs, dependency manifests, and excluded files. [Profile tests](test/profile.test.js) · [Scan tests](test/profileScan.test.js)
+- Demo cache tests cover promotion from the session cache, persistence, the mode switch, and recovery from damaged entries or failed writes. [Demo cache tests](test/demoCache.test.js)
 - Discovery tests exercise the real parser, source filters, Unicode ranges, coverage review, caching, and edit behavior. [Discovery tests](test/conceptAnalysis.test.js)
 - Map tests cover source-evidenced relations, the crossing-free layout, status updates, gutter thread updates and links, and stale navigation. [Map tests](test/conceptMap.test.js)
 - Explanation tests cover explicit selections, overlapping occurrences, request sharing, cancellation, stale responses, cache reuse, rich sidebar rendering, related links, and breadcrumb navigation. They use mocked model responses and synthetic credentials. [Explanation tests](test/explanations.test.js)

@@ -4,7 +4,7 @@ const { setImmediate: tick } = require('node:timers/promises');
 const { registerExplanations } = require('../src/explanations');
 const { readProfile, createProfileStore } = require('../src/profile');
 
-function fixture(t, getProfile) {
+function fixture(t, getProfile, demo) {
   const uri = { toString: () => 'file:///sample.js' };
   let source = 'const f = x => x;\nf(1);';
   const document = {
@@ -58,7 +58,7 @@ function fixture(t, getProfile) {
     }
   };
   const context = { extensionUri: uri, subscriptions: [] };
-  registerExplanations(vscode, context, doc => doc.version === report.documentVersion ? report : undefined, getProfile);
+  registerExplanations(vscode, context, doc => doc.version === report.documentVersion ? report : undefined, getProfile, demo);
   t.after(() => context.subscriptions.forEach(item => item.dispose()));
   const requests = [];
   t.mock.method(globalThis, 'fetch', (_url, options) => new Promise(resolve => {
@@ -323,4 +323,64 @@ test('expertise and model settings partition pending, cached and breadcrumb expl
   await f.explain(f.target('lambda'));
   assert.equal(f.requests.length, 4);
   assert.match(f.view.webview.html, /Tailored walkthrough/);
+});
+
+test('explanations use current named ratings and reuse the default explanation for an unrated inventory', async t => {
+  const store = createProfileStore({ get() {}, async update() {} });
+  const f = fixture(t, store.get);
+  Object.assign(f.report.concepts[0], { level: 2, expertiseArea: 'programmingLanguages', subject: 'javascript' });
+  const target = f.target('lambda');
+  const first = f.explain(target);
+  await tick();
+  f.requests[0].finish('General expertise');
+  await first;
+  const js = { id: 'javascript', label: 'JavaScript' }, react = { id: 'npm:react', label: 'react' };
+  await store.setInventory({ languages: [js], technologies: [react] });
+  await f.explain(target);
+  assert.equal(f.requests.length, 1);
+  await store.set('languages', js.id, 'expert');
+  await store.set('technologies', react.id, 'novice');
+  const revised = f.explain(target);
+  await tick();
+  const { developerExpertise, concept } = JSON.parse(f.requests[1].body.input);
+  assert.deepEqual([concept.level, concept.readerLevel], [2, 3]);
+  assert.deepEqual(developerExpertise.languages, [{ ...js, level: 'expert' }]);
+  assert.deepEqual(developerExpertise.technologies, [{ ...react, level: 'novice' }]);
+  f.requests[1].finish('Specific expertise');
+  await revised;
+  await store.setInventory({ languages: [], technologies: [] });
+  await f.explain(target);
+  assert.equal(f.requests.length, 2);
+  assert.match(f.view.webview.html, /General expertise/);
+});
+
+test('a fresh demo session replays all three rehearsed expertise levels and misses changed explanation inputs', async t => {
+  const disk = new Map();
+  const demo = { track() {}, read: (kind, key) => disk.get(kind + key),
+    save: (kind, key, value) => disk.set(kind + key, structuredClone(value)) };
+  const store = createProfileStore({ get() {}, async update() {} });
+  const levels = ['novice', 'experienced', 'expert'];
+  const rehearsal = fixture(t, store.get, demo);
+  for (const level of levels) {
+    await store.set('expertise', 'programmingLanguages', level);
+    const done = rehearsal.explain(rehearsal.target('lambda'));
+    await tick();
+    rehearsal.requests.at(-1).finish('Walkthrough for ' + level);
+    await done;
+  }
+  assert.equal(rehearsal.requests.length, 3);
+  const replay = fixture(t, store.get, demo);
+  for (const level of levels) {
+    await store.set('expertise', 'programmingLanguages', level);
+    await replay.explain(replay.target('lambda'));
+    assert.ok(replay.view.webview.html.includes('Walkthrough for ' + level));
+  }
+  assert.equal(replay.requests.length, 0);
+  replay.report.concepts[1].name = 'New related concept name';
+  const changed = replay.explain(replay.target('lambda'));
+  await tick();
+  assert.equal(replay.requests.length, 1);
+  replay.requests[0].fail();
+  await changed;
+  assert.equal(disk.size, 3);
 });

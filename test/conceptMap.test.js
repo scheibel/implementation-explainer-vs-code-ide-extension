@@ -3,10 +3,12 @@ const assert = require('node:assert/strict');
 const { buildReport } = require('../src/conceptReport');
 const { layoutMap, mapLocationCommand } = require('../src/conceptMap');
 const { registerConceptEditor } = require('../src/conceptEditor');
+const { createProfileStore } = require('../src/profile');
 
 const anchor = (line, quote) => ({ line, quote, occurrence: 0 });
 const range = (line, start = 0, end = 5) => ({ start: { line, character: start }, end: { line, character: end } });
-const concept = (id, line) => ({ id, name: id, category: 'computing', instances: [{ range: range(line) }] });
+const concept = (id, line) => ({ id, name: id, category: 'computing', level: 2, expertiseArea: 'programmingTheory',
+  subject: null, instances: [{ range: range(line) }] });
 
 test('relations require verified endpoints and an exact quote, and duplicates merge across discovery passes', async () => {
   const edge = { targetId: 'target', label: 'supplies input for', evidence: anchor(1, 'run(value)') };
@@ -46,7 +48,7 @@ test('layout keeps a crossing-free connected backbone, routes a nonplanar graph,
 function fixture() {
   const listeners = [];
   const uri = { path: '/test/a.js', toString: () => 'file:///test/a.js' };
-  const document = { uri, version: 3 };
+  const document = { uri, languageId: 'javascript', version: 3 };
   const a = concept('a', 1), b = concept('b', 1);
   a.name = 'A <value>';
   a.instances.push({ range: range(2) });
@@ -54,26 +56,31 @@ function fixture() {
   const report = { path: 'a.js', documentUri: uri.toString(), documentVersion: 3, concepts: [a, b],
     relations: [{ from: 'a', to: 'b', label: 'supplies input for', evidence: { range: range(2) } }] };
   const state = { phase: 'discovering' };
-  const analysis = { getState: doc => doc === document && state, getReport: doc => doc === document && state.report,
+  const states = new Map([[document, state]]);
+  const analysis = { getState: doc => states.get(doc), getReport: doc => states.get(doc)?.report,
     onDidChange(fn) { listeners.push(fn); return disposable; },
-    changed() { listeners.forEach(fn => fn(document)); } };
+    changed(doc = document) { listeners.forEach(fn => fn(doc)); } };
   const disposable = { dispose() {} };
   const status = { ...disposable, show() { this.visible = true; }, hide() { this.visible = false; } };
-  const panel = { webview: {}, onDidDispose() {}, ...disposable };
+  const viewId = 'implementationExplainer.fileMap';
+  const providers = new Map();
+  const view = { webview: {}, onDidDispose(fn) { this.dispose = fn; } };
   const commands = new Map(), executed = [], selections = [], markers = [];
-  const editor = { document, viewColumn: 1, selection: { active: { line: 2, character: 0 } },
+  const decorations = new Map();
+  const editor = { document, viewColumn: 1, setDecorations(type, ranges) { decorations.set(type.icon, ranges.map(r => r.start.line)); },
+    selection: { active: { line: 2, character: 0 } },
     revealRange() {} };
   const window = {
     visibleTextEditors: [editor], activeTextEditor: editor, createStatusBarItem: () => status,
+    createTextEditorDecorationType: opts => ({ ...disposable, icon: opts.gutterIconPath }),
+    onDidChangeVisibleTextEditors(fn) { this.visibleChanged = fn; return disposable; },
     onDidChangeActiveTextEditor(fn) { this.activeChanged = fn; return disposable; },
-    createWebviewPanel(_id, _title, _column, options) {
-      assert.deepEqual(options.enableCommandUris, [mapLocationCommand]);
-      assert.equal(options.enableScripts, false);
-      return panel;
-    },
+    registerWebviewViewProvider(id, provider) { providers.set(id, provider); return disposable; },
     showTextDocument: async (_doc, opts) => { selections.push(opts.selection); return editor; }
   };
-  const vscode = { window, workspace: { textDocuments: [document] }, Uri: { joinPath: () => uri, from: value => value },
+  const workspace = { textDocuments: [document], commentsVisible: true, getConfiguration() { return { get: () => this.commentsVisible }; },
+    onDidChangeConfiguration(fn) { this.configChanged = fn; return disposable; } };
+  const vscode = { window, workspace, Uri: { joinPath: (_uri, _dir, name) => name, from: value => value },
     comments: { createCommentController() { return { ...disposable, createCommentThread(uri, range, comments) {
       const thread = { uri, range, comments, dispose() { markers.splice(markers.indexOf(this), 1); } };
       markers.push(thread);
@@ -88,10 +95,17 @@ function fixture() {
     Range: class { constructor(line, col, end, endCol) { this.start = { line, character: col }; this.end = { line: end, character: endCol }; } },
     StatusBarAlignment: { Right: 1 }, TextEditorRevealType: { InCenterIfOutsideViewport: 2 }, ViewColumn: { Beside: -2 },
     commands: { registerCommand(id, fn) { commands.set(id, fn); return disposable; },
-      executeCommand: (...args) => executed.push(args) },
+      executeCommand(...args) {
+        executed.push(args);
+        if (args[0] === viewId + '.focus' && !view.webview.html) providers.get(viewId).resolveWebviewView(view);
+      } },
     Disposable: class { constructor(dispose) { this.dispose = dispose; } } };
-  registerConceptEditor(vscode, { subscriptions: [], extensionUri: uri }, analysis);
-  return { uri, document, report, state, analysis, status, panel, commands, executed, selections, markers, editor, window };
+  let expertiseChanged;
+  const profile = createProfileStore({ get() {}, async update() {} }, () => expertiseChanged());
+  registerConceptEditor(vscode, { subscriptions: [], extensionUri: uri }, analysis, profile.get,
+    fn => { expertiseChanged = fn; return disposable; });
+  return { uri, document, report, state, states, analysis, status, providers, view, viewId, commands, executed, selections, markers, editor, window,
+    workspace, decorations, profile };
 }
 
 test('discovery count opens a local map, node links reveal the first instance, and stale links expire', async () => {
@@ -107,9 +121,14 @@ test('discovery count opens a local map, node links reveal the first instance, a
   f.analysis.changed();
   assert.match(f.status.text, /2 concepts/);
   const { command, arguments: args } = f.status.command;
-  f.commands.get(command)(...args);
-  assert.ok(f.executed.every(([id]) => id === 'setContext'));
-  const html = f.panel.webview.html;
+  await f.commands.get(command)(...args);
+  assert.equal(f.executed.at(-1)[0], f.viewId + '.focus');
+  const { views, viewsContainers } = require('../package.json').contributes;
+  assert.ok(viewsContainers.secondarySidebar.some(container =>
+    views[container.id].some(view => view.id === f.viewId && view.type === 'webview') &&
+    views[container.id].some(view => view.id === 'implementationExplainer.explanation')));
+  assert.deepEqual(f.view.webview.options, { enableScripts: false, enableCommandUris: [mapLocationCommand], localResourceRoots: [] });
+  const html = f.view.webview.html;
   assert.match(html, /A &lt;value&gt;/);
   const links = [...html.matchAll(/href="command:implementationExplainer\.mapLocation\?([^"]+)"/g)]
     .map(match => JSON.parse(decodeURIComponent(match[1]))[0]);
@@ -128,16 +147,43 @@ test('discovery count opens a local map, node links reveal the first instance, a
   f.analysis.changed();
   await click(links[0]);
   assert.equal(f.selections.length, 2);
-  assert.doesNotMatch(f.panel.webview.html, /class="node"/);
+  assert.doesNotMatch(f.view.webview.html, /class="node"/);
   assert.equal(f.markers.length, 0);
   f.state.report = { ...f.report, documentVersion: 4, concepts: [], relations: [] };
   f.state.phase = undefined;
   f.analysis.changed();
   assert.match(f.status.text, /0 concepts/);
-  assert.match(f.panel.webview.html, /No concepts/);
+  assert.match(f.view.webview.html, /No concepts/);
   f.window.activeTextEditor = undefined;
   f.window.activeChanged();
   assert.equal(f.status.visible, false);
+});
+
+test('the sidebar map follows the active file and rejects links from a previous file or disposed view', async () => {
+  const f = fixture();
+  f.state.report = f.report;
+  await f.commands.get('implementationExplainer.openMap')();
+  const link = { uri: f.report.documentUri, version: 3, id: 'a' };
+  const click = f.commands.get(mapLocationCommand);
+  const uri = { path: '/test/b.js', toString: () => 'file:///test/b.js' };
+  const document = { uri, version: 3 };
+  const report = { ...f.report, documentUri: uri.toString(), path: 'b.js' };
+  f.states.set(document, { report });
+  f.window.activeTextEditor = { document, viewColumn: 2 };
+  f.window.activeChanged();
+  assert.match(f.view.webview.html, /<h1>b\.js<\/h1>/);
+  f.analysis.changed(f.document);
+  assert.match(f.view.webview.html, /<h1>b\.js<\/h1>/);
+  await click(link);
+  assert.equal(f.selections.length, 0);
+  await click({ ...link, uri: report.documentUri });
+  assert.equal(f.executed.at(-1)[1].uri, report.documentUri);
+  f.view.dispose();
+  await click({ ...link, uri: report.documentUri });
+  assert.equal(f.selections.length, 1);
+  f.window.activeTextEditor = undefined;
+  f.providers.get(f.viewId).resolveWebviewView(f.view);
+  assert.match(f.view.webview.html, /Open a supported source file/);
 });
 
 test('line-number action lists intersecting occurrences on the clicked line and validates a delayed choice', async () => {
@@ -189,6 +235,49 @@ test('clickable gutter threads group exact occurrences, stay collapsed initially
   assert.deepEqual(f.markers, [thread]);
   assert.equal(thread.collapsibleState, 1);
   assert.deepEqual(targets(thread).map(t => t.id), ['b']);
+  f.state.report = undefined;
+  f.analysis.changed();
+  assert.equal(f.markers.length, 0);
+});
+
+test('the gutter compares source difficulty with the active subject rating and repaints without rediscovery', async () => {
+  const f = fixture();
+  const rated = (id, line, level, expertiseArea, subject) => ({ ...concept(id, line), level, expertiseArea, subject });
+  const items = [
+    rated('language', 0, 3, 'programmingLanguages', null), rated('technology', 0, 3, 'projectTechnologies', 'npm:react'),
+    rated('embedded', 1, 2, 'programmingLanguages', 'sql'), rated('theory', 2, 2, 'programmingTheory', null),
+    rated('domain', 3, 1, 'domainKnowledge', null), rated('missing', 4, null, null, null)
+  ];
+  await f.profile.setInventory({ languages: [{ id: 'javascript', label: 'JavaScript' }, { id: 'sql', label: 'SQL' }],
+    technologies: [{ id: 'npm:react', label: 'react' }] });
+  await f.profile.set('languages', 'javascript', 'expert');
+  await f.profile.set('languages', 'sql', 'novice');
+  await f.profile.set('technologies', 'npm:react', 'novice');
+  f.state.report = { ...f.report, concepts: items };
+  f.analysis.changed();
+  const lines = color => f.decorations.get('concept-' + color + '.svg');
+  assert.deepEqual(lines('red'), [0]);
+  assert.deepEqual(lines('yellow'), [1]);
+  assert.deepEqual(lines('blue'), [2]);
+  assert.equal(f.markers.length, 3);
+  const thread = f.markers.find(t => t.range.start.line === 0);
+  assert.match(thread.comments[0].body.value, /concept level 3, your level 1/);
+  await f.profile.set('technologies', 'npm:react', 'expert');
+  assert.deepEqual(lines('red'), []);
+  assert.ok(lines('blue').includes(0));
+  assert.equal(thread.comments[0].author.iconPath, 'concept-blue.svg');
+  await f.profile.set('expertise', 'programmingTheory', 'expert');
+  assert.equal(f.markers.length, 2);
+  assert.deepEqual(f.executed.at(-1).at(-1).sort(), [1, 2]);
+  assert.equal(f.state.report.concepts.length, 6);
+  await f.profile.set('expertise', 'domainKnowledge', 'novice');
+  assert.ok(lines('blue').includes(3));
+  const split = new Map();
+  f.window.visibleChanged([{ document: f.document, setDecorations(type, ranges) { split.set(type.icon, ranges.length); } }]);
+  assert.equal(split.get('concept-blue.svg'), 2);
+  f.workspace.commentsVisible = false;
+  f.workspace.configChanged({ affectsConfiguration: () => true });
+  assert.ok([...f.decorations.values()].every(ranges => !ranges.length));
   f.state.report = undefined;
   f.analysis.changed();
   assert.equal(f.markers.length, 0);

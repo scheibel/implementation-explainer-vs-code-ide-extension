@@ -4,6 +4,9 @@ const { registerExplanations } = require('./explanations');
 const { registerConceptEditor } = require('./conceptEditor');
 const { createProfileStore } = require('./profile');
 const { registerProfileView } = require('./profileView');
+const { registerDemoCache } = require('./demoCache');
+
+let demoCache;
 
 function activate(context) {
   const hint = new vscode.TreeItem('Click a comment icon in the gutter to choose a concept');
@@ -13,11 +16,16 @@ function activate(context) {
       getTreeItem: element => element
     })
   );
-  const profile = createProfileStore(context.workspaceState);
+  const expertiseChanges = new vscode.EventEmitter();
+  context.subscriptions.push(expertiseChanges);
+  const profile = createProfileStore(context.workspaceState, () => expertiseChanges.fire());
   registerProfileView(vscode, context, profile);
-  const analysis = registerConceptAnalysis(vscode, context, profile.get);
-  registerExplanations(vscode, context, analysis.getReport, profile.get);
-  registerConceptEditor(vscode, context, analysis);
+  demoCache = registerDemoCache(vscode, context);
+  const analysis = registerConceptAnalysis(vscode, context, profile.get, demoCache);
+  registerExplanations(vscode, context, analysis.getReport, profile.get, demoCache);
+  registerConceptEditor(vscode, context, analysis, profile.get, expertiseChanges.event);
 }
 
-module.exports = { activate };
+function deactivate() { return demoCache?.flush(); }
+
+module.exports = { activate, deactivate };

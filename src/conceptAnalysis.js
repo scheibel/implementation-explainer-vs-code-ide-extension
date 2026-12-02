@@ -24,11 +24,11 @@ async function sourceToken(vscode, document, extensionUri, source) {
   throw new Error('Place the API key in OpenAPI-token.secret in the workspace or extension folder.');
 }
 
-function registerConceptAnalysis(vscode, context, getProfile = readProfile) {
+function registerConceptAnalysis(vscode, context, getProfile = readProfile, demoCache) {
   const { window, workspace } = vscode;
   const changes = new vscode.EventEmitter();
   const opened = new Map();
-  const discoveryCache = new SessionCache(32);
+  const discoveryCache = new SessionCache(32, 'discovery', demoCache);
   const grammarLanguages = new Set(vscode.extensions.all.flatMap(extension =>
     (extension.packageJSON.contributes?.grammars ?? [])
       .filter(grammar => grammar.language && grammar.scopeName?.startsWith('source.'))
@@ -69,9 +69,9 @@ function registerConceptAnalysis(vscode, context, getProfile = readProfile) {
     clearTimeout(state.timer);
     state.timer = undefined;
     state.refresh?.abort();
-    state.rules = report.concepts.flatMap(({ id, name, category, matcher }) => {
+    state.rules = report.concepts.flatMap(({ id, name, category, level, expertiseArea, subject, matcher }) => {
       if (!matcher) return [];
-      return (matcher.rule.any ?? [matcher.rule]).map(rule => ({ id, name, category, rule, anchors: [] }));
+      return (matcher.rule.any ?? [matcher.rule]).map(rule => ({ id, name, category, level, expertiseArea, subject, rule, anchors: [] }));
     });
     if (document.version === report.documentVersion) publish(document, report);
     else void refresh(document, state);
@@ -92,8 +92,10 @@ function registerConceptAnalysis(vscode, context, getProfile = readProfile) {
       const source = document.getText();
       const { request: settings } = getProfile();
       const key = JSON.stringify([snapshotKey(document, source), settings]);
-      const cached = discoveryCache.get(key);
+      const cached = discoveryCache.get(key) ?? await discoveryCache.restore(key);
+      controller.signal.throwIfAborted();
       if (cached) {
+        discoveryCache.remember(key, cached);
         applyReport(document, state, { ...cached, documentVersion: version });
         return;
       }
@@ -102,12 +104,18 @@ function registerConceptAnalysis(vscode, context, getProfile = readProfile) {
         applyReport(document, state, await buildReport({ ...target, concepts: [], lines, version, signal: controller.signal }));
         return;
       }
-      const token = await sourceToken(vscode, document, context.extensionUri, source);
-      controller.signal.throwIfAborted();
-      const request = { token, languageId, astLanguage, lines, settings };
+      let token;
+      async function requestPass(signal, review) {
+        token ??= await sourceToken(vscode, document, context.extensionUri, source);
+        signal.throwIfAborted();
+        return extractConcepts({ token, languageId, astLanguage, lines, settings, signal, review });
+      }
       const passSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(settings.timeoutSeconds * 1000)]);
+      const firstPass = await demoCache?.read('first-pass', key);
+      controller.signal.throwIfAborted();
       const signal = passSignal();
-      const concepts = await extractConcepts({ ...request, signal });
+      const concepts = firstPass ?? await requestPass(signal);
+      signal.throwIfAborted();
       // Both passes examine the same immutable buffer, so shared rules only need one AST search.
       const snapshot = { ...target, version, lines, matchesByRule: new Map() };
       const report = await buildReport({ ...snapshot, concepts, signal });
@@ -117,20 +125,25 @@ function registerConceptAnalysis(vscode, context, getProfile = readProfile) {
       const { coveredLines, substantiveLines, uncoveredLines } = report.coverage;
       const syntaxOnly = substantiveLines > 1 && report.concepts.every(concept => concept.category === 'language');
       if (coveredLines >= substantiveLines * 0.9 && !syntaxOnly) {
-        discoveryCache.set(key, report);
+        await discoveryCache.set(key, report);
         return;
       }
       state.phase = 'reviewing';
       changes.fire(document);
+      // A failed or interrupted review can retry using the already verified first response.
+      if (!firstPass) await demoCache?.save('first-pass', key, concepts);
+      controller.signal.throwIfAborted();
+      if (document.version !== version) return;
       const review = { uncoveredLines, existingConcepts: report.concepts.map(({ id, category }) => ({ id, category })) };
       const reviewSignal = passSignal();
-      const additions = await extractConcepts({ ...request, review, signal: reviewSignal });
+      const additions = await requestPass(reviewSignal, review);
+      reviewSignal.throwIfAborted();
       if (additions.length) {
         const expanded = await buildReport({ ...snapshot, concepts: concepts.concat(additions), signal: reviewSignal });
         if (controller.signal.aborted) return;
-        discoveryCache.set(key, expanded);
         applyReport(document, state, expanded);
-      } else if (!controller.signal.aborted) discoveryCache.set(key, report);
+        await discoveryCache.set(key, expanded);
+      } else if (!controller.signal.aborted) await discoveryCache.set(key, report);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (state.phase === 'reviewing') void window.showWarningMessage('Implementation Explainer could not finish the coverage review for ' + file + '. ' + error.message);

@@ -1,5 +1,6 @@
 const { execFile } = require('node:child_process');
 const path = require('node:path');
+const { expertiseAreas } = require('./profile');
 const runFile = require('node:util').promisify(execFile);
 
 const astLanguages = new Map([
@@ -17,12 +18,16 @@ const nonCodeModes = new Set(
   'bibtex csv diff dotenv git-commit git-rebase ignore ini json jsonc jsonl latex log markdown plaintext properties search-result snippet toml tsv xml yaml'.split(' ')
 );
 
-function isSourceFile(uri, languageId, grammarLanguages) {
+function isSafeSourcePath(uri) {
   if (uri.scheme !== 'file' && uri.scheme !== 'vscode-remote') return false;
   if (/(^|\/)\.(aws|ssh|gnupg|kube)(\/|$)/i.test(uri.path)) return false;
   const name = path.posix.basename(uri.path).toLowerCase();
   if (/(^|\.)(env|secret|secrets|pem|key|p12|pfx|credentials)(\.|$)/.test(name)) return false;
-  if (/^(id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.npmrc|\.pypirc|\.envrc|\.git-credentials)$/.test(name)) return false;
+  return !/^(id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.npmrc|\.pypirc|\.envrc|\.git-credentials)$/.test(name);
+}
+
+function isSourceFile(uri, languageId, grammarLanguages) {
+  if (!isSafeSourcePath(uri)) return false;
   return astLanguages.has(languageId) || otherSourceLanguages.has(languageId) ||
     (!nonCodeModes.has(languageId) && Boolean(grammarLanguages?.has(languageId)));
 }
@@ -123,7 +128,7 @@ async function buildReport({ concepts, file, documentUri, version, lines, langua
   const position = astPositions(lines);
   const groups = new Map();
   const evidenced = new Set();
-  for (const { id, name, category, rule, anchors } of concepts) {
+  for (const { id, name, category, level, expertiseArea, subject, rule, anchors } of concepts) {
     signal.throwIfAborted();
     const evidence = anchors.map(anchor => locateAnchor(anchor, source, lineStarts)).filter(Boolean);
     let ranges = evidence;
@@ -144,6 +149,9 @@ async function buildReport({ concepts, file, documentUri, version, lines, langua
     for (const anchor of evidence) evidenced.add(anchor.start.line);
     if (!groups.has(id)) groups.set(id, { id, name, category, rules: new Map(), ranges: new Map() });
     const group = groups.get(id);
+    if (!group.level && [1, 2, 3].includes(level) && expertiseAreas.includes(expertiseArea)) {
+      Object.assign(group, { level, expertiseArea, subject: typeof subject === 'string' && subject.trim() ? subject.trim() : null });
+    }
     group.rules.set(JSON.stringify(matchedRule), matchedRule);
     for (const range of ranges) {
       group.ranges.set(JSON.stringify(range), range);
@@ -157,8 +165,8 @@ async function buildReport({ concepts, file, documentUri, version, lines, langua
     };
     const instances = Array.from(group.ranges.values(), range => ({ path: file, range }));
     instances.sort((a, b) => comparePositions(a.range.start, b.range.start));
-    const { id, name, category } = group;
-    return { id, name, category, matcher, instances };
+    const { id, name, category, level = null, expertiseArea = null, subject = null } = group;
+    return { id, name, category, level, expertiseArea, subject, matcher, instances };
   });
   const coverage = measureCoverage(lines, evidenced, languageId ?? astLanguage);
   const relations = new Map();
@@ -172,8 +180,8 @@ async function buildReport({ concepts, file, documentUri, version, lines, langua
       relations.set(JSON.stringify(relation), relation);
     }
   }
-  return { schemaVersion: 1, documentUri, path: file, documentVersion: version,
+  return { schemaVersion: 2, documentUri, path: file, documentVersion: version,
     concepts: results, relations: [...relations.values()], coverage };
 }
 
-module.exports = { astLanguages, isSourceFile, buildReport, comparePositions };
+module.exports = { astLanguages, isSafeSourcePath, isSourceFile, buildReport, comparePositions };

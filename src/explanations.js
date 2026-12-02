@@ -3,7 +3,7 @@ const { comparePositions } = require('./conceptReport');
 const { explainOccurrence } = require('./terra');
 const { snapshotKey, SessionCache } = require('./sessionCache');
 const { registerExplanationView, navigationCommand } = require('./explanationView');
-const { readProfile } = require('./profile');
+const { readProfile, explanationProfile, readerLevel } = require('./profile');
 
 const explainCommand = 'implementationExplainer.explain';
 
@@ -54,10 +54,10 @@ function relatedChoices(vscode, document, report, selectedId, selectedRange) {
   return choices;
 }
 
-function registerExplanations(vscode, context, getReport, getProfile = readProfile) {
+function registerExplanations(vscode, context, getReport, getProfile = readProfile, demoCache) {
   const { window, workspace, commands } = vscode;
   const panel = registerExplanationView(vscode, context);
-  const cache = new SessionCache(128);
+  const cache = new SessionCache(128, 'explanation', demoCache);
   let pending;
   let selection;
   let ancestors = [];
@@ -78,17 +78,25 @@ function registerExplanations(vscode, context, getReport, getProfile = readProfi
   async function generate(job, document, source, input) {
     try {
       const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(input.profile.request.timeoutSeconds * 1000)]);
-      const token = await sourceToken(vscode, document, context.extensionUri, source);
+      const cached = await cache.restore(job.key);
       signal.throwIfAborted();
-      const result = await explainOccurrence({ token, signal, source, languageId: document.languageId, ...input });
+      let result = cached;
+      if (!result) {
+        const token = await sourceToken(vscode, document, context.extensionUri, source);
+        signal.throwIfAborted();
+        result = await explainOccurrence({ token, signal, source, languageId: document.languageId, ...input });
+        signal.throwIfAborted();
+      }
       if (pending !== job) return;
       if (document.version !== selection.target.version) {
         cancel('The source changed. Select a current occurrence to explain it.', true);
         return;
       }
-      cache.set(job.key, result);
+      if (cached) cache.remember(job.key, result);
+      const write = cached ? undefined : cache.set(job.key, result);
       pending = undefined;
       display({ ...selection, result, message: '' });
+      await write;
     } catch (error) {
       if (pending !== job) return;
       pending = undefined;
@@ -106,10 +114,16 @@ function registerExplanations(vscode, context, getReport, getProfile = readProfi
       return;
     }
     const source = document.getText();
-    const profile = getProfile();
-    const key = JSON.stringify([snapshotKey(document, source), concept.id, target.span, profile]);
+    const profile = explanationProfile(getProfile());
+    const { id, name, category, level, expertiseArea, subject } = concept;
+    const selectedConcept = { id, name, category };
+    if (level && expertiseArea) Object.assign(selectedConcept, { level, expertiseArea, subject,
+      readerLevel: readerLevel(concept, document.languageId, profile.expertise) });
     const range = editorRange(vscode, instance.range);
     const related = relatedChoices(vscode, document, report, concept.id, range);
+    const availableConcepts = [...related.values()];
+    const relations = (report.relations ?? []).filter(r => r.from === id || r.to === id);
+    const key = JSON.stringify([snapshotKey(document, source), selectedConcept, target.span, profile, availableConcepts, relations]);
     const activeEditor = window.activeTextEditor;
     const originColumn = revealSource ? selection.column : activeEditor?.document === document && activeEditor.viewColumn;
     const column = originColumn || window.visibleTextEditors.find(editor => editor.document === document)?.viewColumn;
@@ -123,11 +137,9 @@ function registerExplanations(vscode, context, getReport, getProfile = readProfi
     }
     const result = saved?.key === key ? saved.result : cache.get(key);
     if (!result && !pending) {
-      const { id, name, category } = concept;
-      const relations = (report.relations ?? []).filter(r => r.from === id || r.to === id);
       pending = { key, controller: new AbortController() };
-      pending.done = generate(pending, document, source, { concept: { id, name, category }, range: instance.range,
-        availableConcepts: [...related.values()], relations, profile });
+      pending.done = generate(pending, document, source, { concept: selectedConcept, range: instance.range,
+        availableConcepts, relations, profile });
     }
     display(result ? { ...info, result } : { ...info, message: 'Generating explanation…' });
     const reveal = revealSource && window.showTextDocument(document, { viewColumn: column, selection: range, preserveFocus: true });

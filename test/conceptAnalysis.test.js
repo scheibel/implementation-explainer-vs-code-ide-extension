@@ -146,8 +146,8 @@ function editorFixture(original = '// 🦊\r\nconst read = x => x;\r\n') {
     document.version++;
     listeners.change({ document, contentChanges: [{ text }] });
   }
-  function start(getProfile) {
-    const analysis = registerConceptAnalysis(vscode, context, getProfile);
+  function start(getProfile, demo) {
+    const analysis = registerConceptAnalysis(vscode, context, getProfile, demo);
     analysis.onDidChange(doc => {
       const report = analysis.getReport(doc);
       if (!report) findings.delete(doc.uri);
@@ -179,10 +179,14 @@ test('opening a source editor publishes a concept report and refreshes verified 
     assert.equal(body.text.format.name, 'source_concepts');
     assert.ok(!body.text.format.schema.properties.concepts.items.properties.explanation);
     assert.ok(!body.text.format.schema.properties.concepts.items.properties.walkthrough);
+    const shape = body.text.format.schema.properties.concepts.items;
+    assert.deepEqual(shape.properties.level.enum, [1, 2, 3]);
+    assert.ok(['level', 'expertiseArea', 'subject'].every(key => shape.required.includes(key)));
     assert.equal(body.input.includes(key), false);
     assert.deepEqual(JSON.parse(body.input).lines[1], [1, 'const read = x => x;']);
     return apiOutput([
-      { id: 'lambda', name: 'Lambda', category: 'language', rule: { kind: 'arrow_function' }, anchors: [anchor(1, 'x => x')] },
+      { id: 'lambda', name: 'Lambda', category: 'language', level: 2, expertiseArea: 'programmingLanguages', subject: 'javascript',
+        rule: { kind: 'arrow_function' }, anchors: [anchor(1, 'x => x')] },
       { id: 'abstraction', name: 'Abstraction', rule: null, anchors: [anchor(1, 'read')] }
     ]);
   });
@@ -197,6 +201,7 @@ test('opening a source editor publishes a concept report and refreshes verified 
   const [lambda, abstraction] = initial;
   assert.equal(lambda.name, 'Lambda');
   assert.equal(lambda.id, 'lambda');
+  assert.deepEqual([lambda.level, lambda.expertiseArea, lambda.subject], [2, 'programmingLanguages', 'javascript']);
   assert.deepEqual(lambda.instances[0].range.start, { line: 1, character: 13 });
   assert.deepEqual(lambda.instances[0].range.end, { line: 1, character: 19 });
   assert.equal(abstraction.name, 'Abstraction');
@@ -208,6 +213,7 @@ test('opening a source editor publishes a concept report and refreshes verified 
   const [, local] = await refreshed;
   assert.deepEqual(local[0].instances.map(d => d.range.start.line), [2, 3]);
   assert.ok(local.length === 1 && local[0].id === 'lambda');
+  assert.deepEqual([local[0].level, local[0].expertiseArea, local[0].subject], [2, 'programmingLanguages', 'javascript']);
   const cleared = once(events, 'published');
   edit('const value = 0;');
   assert.deepEqual((await cleared)[1], []);
@@ -366,11 +372,51 @@ test('both discovery passes use one request configuration and expertise does not
     listeners.visible([editor]);
     await ready;
   }
-  profile = readProfile({ ...profile, expertise: { domainKnowledge: 'expert' } });
+  profile = readProfile({ ...profile, expertise: { domainKnowledge: 'expert' },
+    inventory: { technologies: [{ id: 'npm:private-subject', label: 'private-subject' }] },
+    ratings: { technologies: { 'npm:private-subject': 'novice' } } });
   await reopen();
   assert.equal(calls.length, 2);
   profile = readProfile({ ...profile, request: { ...profile.request, effort: 'high' } });
   await reopen();
   assert.equal(calls.length, 4);
   assert.ok(calls.slice(2).every(call => call.reasoning.effort === 'high'));
+  for (const [index, call] of calls.slice(2).entries()) {
+    assert.equal(call.input, calls[index].input);
+    assert.equal(call.instructions, calls[index].instructions);
+    assert.ok(!JSON.stringify(call).includes('private-subject'));
+  }
+});
+
+test('a demo restart resumes an interrupted review and replays completed discovery across expertise levels', async t => {
+  const disk = new Map(), calls = [];
+  const demo = { track() {}, read: (kind, key) => disk.get(kind + key),
+    save: (kind, key, value) => disk.set(kind + key, structuredClone(value)) };
+  let failReview = true;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const { review } = JSON.parse(JSON.parse(options.body).input);
+    calls.push(review ? 'review' : 'discovery');
+    if (review && failReview) return { ok: false, status: 429 };
+    return apiOutput([{ id: review ? 'callback' : 'lambda', name: 'Function', category: 'computing',
+      anchors: [anchor(review ? 1 : 0, review ? 'g()' : 'f()')], rule: null }]);
+  });
+  async function open(expertise, offline = false) {
+    const f = editorFixture('f();\ng();');
+    f.document.version = offline ? 42 : 1;
+    if (offline) f.vscode.workspace.fs.readFile = async () => { throw new Error('Offline'); };
+    const analysis = f.start(() => readProfile({ expertise: { programmingTheory: expertise } }), demo);
+    await new Promise(resolve => analysis.onDidChange(doc => {
+      if (doc === f.document && !analysis.getState(doc)?.phase) resolve();
+    }));
+    const report = analysis.getReport(f.document);
+    f.context.subscriptions.forEach(d => d.dispose());
+    return report;
+  }
+  assert.equal((await open('novice')).concepts.length, 1);
+  failReview = false;
+  assert.equal((await open('novice')).concepts.length, 2);
+  const replay = await open('expert', true);
+  assert.equal(replay.concepts.length, 2);
+  assert.equal(replay.documentVersion, 42);
+  assert.deepEqual(calls, ['discovery', 'review', 'review']);
 });
