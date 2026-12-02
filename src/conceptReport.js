@@ -84,19 +84,56 @@ function comparePositions(a, b) {
   return a.line - b.line || a.character - b.character;
 }
 
-async function buildReport({ concepts, file, documentUri, version, lines, astLanguage, signal }) {
+// A function-sized match explains its declaration, not every statement in its body.
+// Count the starting lines of verified anchors and matches against substantive lines.
+function measureCoverage(lines, evidenced, language) {
+  const hashComments = /^(bash|shellscript|python|ruby|r|perl|powershell|yaml|elixir|nix|julia|hcl|terraform|makefile)$/i.test(language);
+  const dashComments = /^(sql|haskell|lua|ada|elm|vhdl)$/i.test(language);
+  let blockEnd = '';
+  let substantiveLines = 0;
+  const uncoveredLines = [];
+  for (const [line, text] of lines.entries()) {
+    let remaining = text.trim();
+    while (remaining) {
+      if (!blockEnd) {
+        if (remaining.startsWith('/*')) blockEnd = '*/';
+        else if (remaining.startsWith('<!--')) blockEnd = '-->';
+        else break;
+      }
+      const end = remaining.indexOf(blockEnd);
+      if (end < 0) {
+        remaining = '';
+        break;
+      }
+      remaining = remaining.slice(end + blockEnd.length).trimStart();
+      blockEnd = '';
+    }
+    if (/^[\s{}()[\];,.]*$/.test(remaining) || remaining.startsWith('//') || remaining.startsWith('#!') ||
+        (hashComments && remaining.startsWith('#')) || (dashComments && remaining.startsWith('--'))) continue;
+    substantiveLines++;
+    if (!evidenced.has(line)) uncoveredLines.push(line);
+  }
+  return { substantiveLines, coveredLines: substantiveLines - uncoveredLines.length, uncoveredLines };
+}
+
+async function buildReport({ concepts, file, documentUri, version, lines, languageId, astLanguage, signal, matchesByRule = new Map() }) {
   const source = lines.join('\n');
   const lineStarts = [0];
   for (let i = 1; i < lines.length; i++) lineStarts.push(lineStarts[i - 1] + lines[i - 1].length + 1);
   const position = astPositions(lines);
   const groups = new Map();
-  for (const { id, name, explanation, rule, anchors } of concepts) {
+  const evidenced = new Set();
+  for (const { id, name, category, rule, anchors } of concepts) {
     signal.throwIfAborted();
     const evidence = anchors.map(anchor => locateAnchor(anchor, source, lineStarts)).filter(Boolean);
     let ranges = evidence;
     let matchedRule = null;
     if (astLanguage && rule) {
-      const matches = await findAstRanges(astLanguage, rule, source, position, signal);
+      const key = JSON.stringify(rule);
+      if (!matchesByRule.has(key)) {
+        matchesByRule.set(key, await findAstRanges(astLanguage, rule, source, position, signal));
+      }
+      const matches = matchesByRule.get(key);
       if (matches.length && evidence.every(anchor => matches.some(match =>
         comparePositions(match.start, anchor.start) <= 0 && comparePositions(match.end, anchor.end) >= 0))) {
         matchedRule = rule;
@@ -104,10 +141,14 @@ async function buildReport({ concepts, file, documentUri, version, lines, astLan
       }
     }
     if (!ranges.length) continue;
-    if (!groups.has(id)) groups.set(id, { id, name, explanation, rules: new Map(), ranges: new Map() });
+    for (const anchor of evidence) evidenced.add(anchor.start.line);
+    if (!groups.has(id)) groups.set(id, { id, name, category, rules: new Map(), ranges: new Map() });
     const group = groups.get(id);
     group.rules.set(JSON.stringify(matchedRule), matchedRule);
-    for (const range of ranges) group.ranges.set(JSON.stringify(range), range);
+    for (const range of ranges) {
+      group.ranges.set(JSON.stringify(range), range);
+      evidenced.add(range.start.line);
+    }
   }
   const results = Array.from(groups.values(), group => {
     const rules = Array.from(group.rules.values());
@@ -116,9 +157,23 @@ async function buildReport({ concepts, file, documentUri, version, lines, astLan
     };
     const instances = Array.from(group.ranges.values(), range => ({ path: file, range }));
     instances.sort((a, b) => comparePositions(a.range.start, b.range.start));
-    return { id: group.id, name: group.name, explanation: group.explanation, matcher, instances };
+    const { id, name, category } = group;
+    return { id, name, category, matcher, instances };
   });
-  return { schemaVersion: 1, documentUri, path: file, documentVersion: version, concepts: results };
+  const coverage = measureCoverage(lines, evidenced, languageId ?? astLanguage);
+  const relations = new Map();
+  for (const { id, relations: proposed = [] } of concepts) {
+    if (!groups.has(id)) continue;
+    for (const { targetId, label, evidence } of proposed) {
+      if (id === targetId || !groups.has(targetId) || !label.trim()) continue;
+      const range = locateAnchor(evidence, source, lineStarts);
+      if (!range) continue;
+      const relation = { from: id, to: targetId, label: label.trim(), evidence: { path: file, range } };
+      relations.set(JSON.stringify(relation), relation);
+    }
+  }
+  return { schemaVersion: 1, documentUri, path: file, documentVersion: version,
+    concepts: results, relations: [...relations.values()], coverage };
 }
 
-module.exports = { astLanguages, isSourceFile, buildReport };
+module.exports = { astLanguages, isSourceFile, buildReport, comparePositions };

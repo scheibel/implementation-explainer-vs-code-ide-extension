@@ -1,8 +1,10 @@
 const path = require('node:path');
 const { astLanguages, isSourceFile, buildReport } = require('./conceptReport');
 const { extractConcepts } = require('./terra');
+const { snapshotKey, SessionCache } = require('./sessionCache');
 
-async function readToken(vscode, folder, extensionUri) {
+async function sourceToken(vscode, document, extensionUri, source) {
+  const folder = vscode.workspace.getWorkspaceFolder(document.uri);
   const roots = [extensionUri];
   if (folder && folder.uri.toString() !== extensionUri.toString()) roots.unshift(folder.uri);
   for (const root of roots) {
@@ -15,6 +17,7 @@ async function readToken(vscode, folder, extensionUri) {
     }
     const token = Buffer.from(bytes).toString('utf8').trim();
     if (!token || /\s/.test(token)) throw new Error('OpenAPI-token.secret must contain a single API key.');
+    if (source.includes(token)) throw new Error('Source contains the configured API key. Analysis skipped.');
     return token;
   }
   throw new Error('Place the API key in OpenAPI-token.secret in the workspace or extension folder.');
@@ -22,8 +25,9 @@ async function readToken(vscode, folder, extensionUri) {
 
 function registerConceptAnalysis(vscode, context) {
   const { window, workspace } = vscode;
-  const diagnostics = vscode.languages.createDiagnosticCollection('implementationExplainer');
+  const changes = new vscode.EventEmitter();
   const opened = new Map();
+  const discoveryCache = new SessionCache(32);
   const grammarLanguages = new Set(vscode.extensions.all.flatMap(extension =>
     (extension.packageJSON.contributes?.grammars ?? [])
       .filter(grammar => grammar.language && grammar.scopeName?.startsWith('source.'))
@@ -31,16 +35,8 @@ function registerConceptAnalysis(vscode, context) {
 
   function publish(document, report) {
     if (document.version !== report.documentVersion) return;
-    const findings = report.concepts.flatMap(({ id, name, explanation, instances }) =>
-      instances.map(({ range: { start, end } }) => {
-        const range = new vscode.Range(start.line, start.character, end.line, end.character);
-        const message = explanation ? name + ' — ' + explanation : name;
-        const finding = new vscode.Diagnostic(range, message, vscode.DiagnosticSeverity.Information);
-        finding.source = 'Implementation Explainer';
-        finding.code = id;
-        return finding;
-      }));
-    diagnostics.set(document.uri, findings);
+    opened.get(document).report = report;
+    changes.fire(document);
   }
 
   function showFailure(file, error) {
@@ -48,7 +44,7 @@ function registerConceptAnalysis(vscode, context) {
   }
 
   async function refresh(document, state) {
-    if (!state.rules?.length) return;
+    state.timer = undefined;
     const controller = new AbortController();
     state.refresh = controller;
     try {
@@ -59,7 +55,25 @@ function registerConceptAnalysis(vscode, context) {
       if (!controller.signal.aborted) publish(document, report);
     } catch (error) {
       if (!controller.signal.aborted) showFailure(state.target.file, error);
+    } finally {
+      if (state.refresh === controller) {
+        state.refresh = undefined;
+        if (!controller.signal.aborted) changes.fire(document);
+      }
     }
+  }
+
+  function applyReport(document, state, report) {
+    if (state.controller.signal.aborted) return;
+    clearTimeout(state.timer);
+    state.timer = undefined;
+    state.refresh?.abort();
+    state.rules = report.concepts.flatMap(({ id, name, category, matcher }) => {
+      if (!matcher) return [];
+      return (matcher.rule.any ?? [matcher.rule]).map(rule => ({ id, name, category, rule, anchors: [] }));
+    });
+    if (document.version === report.documentVersion) publish(document, report);
+    else void refresh(document, state);
   }
 
   async function analyze(document) {
@@ -68,32 +82,62 @@ function registerConceptAnalysis(vscode, context) {
     const folder = workspace.getWorkspaceFolder(uri);
     const file = folder ? path.posix.relative(folder.uri.path, uri.path) : path.posix.basename(uri.path);
     const astLanguage = astLanguages.get(languageId) ?? null;
-    const target = { file, documentUri: uri.toString(), astLanguage };
+    const target = { file, documentUri: uri.toString(), languageId, astLanguage };
     const controller = new AbortController();
-    const state = { controller, target };
+    const state = { controller, target, phase: 'discovering' };
     opened.set(document, state);
+    changes.fire(document);
     try {
       const source = document.getText();
-      const lines = source.split(/\r\n|\r|\n/);
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
-      let concepts = [];
-      if (source.trim()) {
-        const token = await readToken(vscode, folder, context.extensionUri);
-        signal.throwIfAborted();
-        if (source.includes(token)) throw new Error('Source contains the configured API key. Analysis skipped.');
-        concepts = await extractConcepts({ token, languageId, astLanguage, lines, signal });
+      const key = snapshotKey(document, source);
+      const cached = discoveryCache.get(key);
+      if (cached) {
+        applyReport(document, state, { ...cached, documentVersion: version });
+        return;
       }
-      const report = await buildReport({ ...target, concepts, version, lines, signal });
-      if (controller.signal.aborted) return;
-      // Only rules verified against the original snapshot can be reapplied after edits.
-      state.rules = report.concepts.flatMap(({ id, name, explanation, matcher }) => {
-        if (!matcher) return [];
-        return (matcher.rule.any ?? [matcher.rule]).map(rule => ({ id, name, explanation, rule, anchors: [] }));
-      });
-      if (document.version === version) publish(document, report);
-      else await refresh(document, state);
+      const lines = source.split(/\r\n|\r|\n/);
+      if (!source.trim()) {
+        applyReport(document, state, await buildReport({ ...target, concepts: [], lines, version, signal: controller.signal }));
+        return;
+      }
+      const token = await sourceToken(vscode, document, context.extensionUri, source);
+      controller.signal.throwIfAborted();
+      const request = { token, languageId, astLanguage, lines };
+      const passSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
+      const signal = passSignal();
+      const concepts = await extractConcepts({ ...request, signal });
+      // Both passes examine the same immutable buffer, so shared rules only need one AST search.
+      const snapshot = { ...target, version, lines, matchesByRule: new Map() };
+      const report = await buildReport({ ...snapshot, concepts, signal });
+      applyReport(document, state, report);
+      if (controller.signal.aborted || document.version !== version) return;
+
+      const { coveredLines, substantiveLines, uncoveredLines } = report.coverage;
+      const syntaxOnly = substantiveLines > 1 && report.concepts.every(concept => concept.category === 'language');
+      if (coveredLines >= substantiveLines * 0.9 && !syntaxOnly) {
+        discoveryCache.set(key, report);
+        return;
+      }
+      state.phase = 'reviewing';
+      changes.fire(document);
+      const review = { uncoveredLines, existingConcepts: report.concepts.map(({ id, category }) => ({ id, category })) };
+      const reviewSignal = passSignal();
+      const additions = await extractConcepts({ ...request, review, signal: reviewSignal });
+      if (additions.length) {
+        const expanded = await buildReport({ ...snapshot, concepts: concepts.concat(additions), signal: reviewSignal });
+        if (controller.signal.aborted) return;
+        discoveryCache.set(key, expanded);
+        applyReport(document, state, expanded);
+      } else if (!controller.signal.aborted) discoveryCache.set(key, report);
     } catch (error) {
-      if (!controller.signal.aborted) showFailure(file, error);
+      if (controller.signal.aborted) return;
+      if (state.phase === 'reviewing') void window.showWarningMessage('Implementation Explainer could not finish the coverage review for ' + file + '. ' + error.message);
+      else showFailure(file, error);
+    } finally {
+      if (!controller.signal.aborted) {
+        state.phase = undefined;
+        changes.fire(document);
+      }
     }
   }
 
@@ -104,7 +148,7 @@ function registerConceptAnalysis(vscode, context) {
     state.refresh?.abort();
     clearTimeout(state.timer);
     opened.delete(document);
-    diagnostics.delete(document.uri);
+    changes.fire(document);
   }
 
   function analyzeVisible(editors) {
@@ -122,10 +166,11 @@ function registerConceptAnalysis(vscode, context) {
     workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
       const state = opened.get(document);
       if (!state || !contentChanges.length) return;
-      diagnostics.delete(document.uri);
+      state.report = undefined;
       state.refresh?.abort();
       clearTimeout(state.timer);
-      if (state.rules?.length) state.timer = setTimeout(() => refresh(document, state), 100);
+      if (state.rules) state.timer = setTimeout(() => refresh(document, state), 100);
+      changes.fire(document);
     }),
     window.tabGroups.onDidChangeTabs(({ closed }) => {
       if (!closed.length) return;
@@ -143,10 +188,22 @@ function registerConceptAnalysis(vscode, context) {
     }),
     new vscode.Disposable(() => {
       for (const document of opened.keys()) forget(document);
-      diagnostics.dispose();
+      changes.dispose();
     })
   );
   analyzeVisible(window.visibleTextEditors);
+  function getReport(document) {
+    const report = opened.get(document)?.report;
+    return report?.documentVersion === document.version ? report : undefined;
+  }
+  function getState(document) {
+    const state = opened.get(document);
+    if (!state) return;
+    const report = getReport(document);
+    const phase = state.timer || state.refresh ? 'updating' : state.phase;
+    return { phase, report };
+  }
+  return { getReport, getState, onDidChange: changes.event };
 }
 
-module.exports = { registerConceptAnalysis };
+module.exports = { registerConceptAnalysis, sourceToken };

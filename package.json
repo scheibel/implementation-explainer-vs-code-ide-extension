@@ -1,7 +1,7 @@
 {
   "name": "implementation-explainer-vs-code-ide-extension",
   "displayName": "Implementation Explainer",
-  "description": "Explain programming concepts in opened source files with editor diagnostics.",
+  "description": "Explore concepts in a file map and explain source occurrences from the editor gutter.",
   "version": "0.1.0",
   "publisher": "local-dev",
   "private": true,
@@ -20,7 +20,32 @@
     "onStartupFinished"
   ],
   "contributes": {
+    "viewsContainers": {
+      "secondarySidebar": [
+        { "id": "implementation-explainer", "title": "Implementation Explainer", "icon": "media/explanation.svg" }
+      ]
+    },
+    "commands": [
+      { "command": "implementationExplainer.openMap", "category": "Implementation Explainer", "title": "Open File Concept Map" },
+      { "command": "implementationExplainer.pickLineConcept", "category": "Implementation Explainer", "title": "Choose Concept on This Line…" },
+      { "command": "implementationExplainer.explain", "category": "Implementation Explainer", "title": "Explain Concept at Cursor" },
+      { "command": "implementationExplainer.cancelExplanation", "category": "Implementation Explainer", "title": "Cancel Explanation", "icon": "$(close)" }
+    ],
+    "menus": {
+      "editor/lineNumber/context": [
+        { "command": "implementationExplainer.pickLineConcept", "when": "editorLineNumber in implementationExplainer.markedLines", "group": "navigation" }
+      ],
+      "view/title": [
+        { "command": "implementationExplainer.cancelExplanation", "when": "view == implementationExplainer.explanation && implementationExplainer.explanationLoading", "group": "navigation" }
+      ],
+      "commandPalette": [
+        { "command": "implementationExplainer.cancelExplanation", "when": "implementationExplainer.explanationLoading" }
+      ]
+    },
     "views": {
+      "implementation-explainer": [
+        { "id": "implementationExplainer.explanation", "name": "Explanation", "type": "webview" }
+      ],
       "explorer": [
         {
           "id": "implementationExplainer.explorer",

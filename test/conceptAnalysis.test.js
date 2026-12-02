@@ -1,6 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter, once } = require('node:events');
+const { readFile } = require('node:fs/promises');
+const path = require('node:path');
 const { registerConceptAnalysis } = require('../src/conceptAnalysis');
 const { buildReport, isSourceFile } = require('../src/conceptReport');
 const { extractConcepts } = require('../src/terra');
@@ -95,17 +97,14 @@ test('one concept with multiple syntactic forms has one reusable rule and distin
   assert.equal(concepts[0].instances.length, 2);
 });
 
-test('opening a source editor publishes concept diagnostics and refreshes verified rules locally', async t => {
+function editorFixture(original = '// 🦊\r\nconst read = x => x;\r\n') {
   const listeners = {};
   const events = new EventEmitter();
   const findings = new Map();
-  const log = t.mock.method(console, 'log', () => {});
-  const errorLog = t.mock.method(console, 'error', () => {});
   const listen = name => fn => { listeners[name] = fn; return { dispose() {} }; };
   const uri = path => ({ scheme: 'file', path, toString: () => 'file://' + path });
   const folder = { uri: uri('/workspace') };
   const key = 'synthetic-test-key';
-  const original = '// 🦊\r\nconst read = x => x;\r\n';
   let text = original;
   const document = {
     uri: uri('/workspace/src/show.js'), languageId: 'javascript', version: 7,
@@ -119,25 +118,17 @@ test('opening a source editor publishes concept diagnostics and refreshes verifi
     visibleTextEditors: [editor, other],
     onDidChangeVisibleTextEditors: listen('visible'),
     showErrorMessage: message => events.emit('notification', message),
+    showWarningMessage: message => events.emit('warning', message),
     tabGroups: { all: [{ tabs: [tab] }], onDidChangeTabs: listen('tabs') }
   };
   const vscode = {
     window, extensions: { all: [] }, TabInputText, Disposable: class { constructor(dispose) { this.dispose = dispose; } },
-    Range: class {
-      constructor(line, character, endLine, endCharacter) {
-        this.start = { line, character };
-        this.end = { line: endLine, character: endCharacter };
-      }
+    EventEmitter: class {
+      bus = new EventEmitter();
+      event = fn => { this.bus.on('change', fn); return { dispose: () => this.bus.off('change', fn) }; };
+      fire(document) { this.bus.emit('change', document); }
+      dispose() { this.bus.removeAllListeners(); }
     },
-    DiagnosticSeverity: { Information: 2 },
-    Diagnostic: class {
-      constructor(range, message, severity) { Object.assign(this, { range, message, severity }); }
-    },
-    languages: { createDiagnosticCollection: () => ({
-      set(uri, items) { findings.set(uri, items); events.emit('published', uri, items); },
-      delete: uri => findings.delete(uri),
-      dispose: () => findings.clear()
-    }) },
     Uri: { joinPath: (base, name) => uri(base.path + '/' + name) },
     workspace: {
       getWorkspaceFolder: () => folder, onDidOpenTextDocument: listen('open'), onDidCloseTextDocument: listen('close'),
@@ -149,27 +140,48 @@ test('opening a source editor publishes concept diagnostics and refreshes verifi
     }
   };
   const context = { extensionUri: uri('/extension'), subscriptions: [] };
-  const explanation = 'This arrow expression defines an inline function.';
   function edit(newText) {
     text = newText;
     document.version++;
     listeners.change({ document, contentChanges: [{ text }] });
   }
+  function start() {
+    const analysis = registerConceptAnalysis(vscode, context);
+    analysis.onDidChange(doc => {
+      const report = analysis.getReport(doc);
+      if (!report) findings.delete(doc.uri);
+      else if (report !== findings.get(doc.uri)) {
+        findings.set(doc.uri, report);
+        events.emit('published', doc.uri, report.concepts);
+      }
+    });
+    return analysis;
+  }
+  return { listeners, events, findings, key, original, document, editor, tab, window, vscode, uri, context, start, edit };
+}
+
+test('opening a source editor publishes a concept report and refreshes verified rules locally', async t => {
+  const { listeners, events, findings, key, original, document, editor, tab, window, uri, context, start, edit } = editorFixture();
+  const log = t.mock.method(console, 'log', () => {});
+  const errorLog = t.mock.method(console, 'error', () => {});
   const fetchMock = t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url, 'https://api.openai.com/v1/responses');
     assert.equal(options.headers.Authorization, 'Bearer ' + key);
     const body = JSON.parse(options.body);
     assert.equal(body.model, 'gpt-6.1-terra');
     assert.equal(body.text.format.strict, true);
+    assert.equal(body.text.format.name, 'source_concepts');
+    assert.ok(!body.text.format.schema.properties.concepts.items.properties.explanation);
+    assert.ok(!body.text.format.schema.properties.concepts.items.properties.walkthrough);
     assert.equal(body.input.includes(key), false);
     assert.deepEqual(JSON.parse(body.input).lines[1], [1, 'const read = x => x;']);
     return apiOutput([
-      { id: 'lambda', name: 'Lambda', explanation, rule: { kind: 'arrow_function' }, anchors: [anchor(1, 'x => x')] },
+      { id: 'lambda', name: 'Lambda', category: 'language', rule: { kind: 'arrow_function' }, anchors: [anchor(1, 'x => x')] },
       { id: 'abstraction', name: 'Abstraction', rule: null, anchors: [anchor(1, 'read')] }
     ]);
   });
   const first = once(events, 'published');
-  registerConceptAnalysis(vscode, context);
+  start();
   listeners.visible([editor, editor]);
   listeners.open(document);
   listeners.open({ ...document, uri: uri('/workspace/background.js') });
@@ -177,21 +189,19 @@ test('opening a source editor publishes concept diagnostics and refreshes verifi
   assert.equal(publishedUri, document.uri);
   assert.equal(initial.length, 2);
   const [lambda, abstraction] = initial;
-  assert.equal(lambda.message, 'Lambda — ' + explanation);
-  assert.equal(lambda.code, 'lambda');
-  assert.equal(lambda.source, 'Implementation Explainer');
-  assert.equal(lambda.severity, vscode.DiagnosticSeverity.Information);
-  assert.deepEqual(lambda.range.start, { line: 1, character: 13 });
-  assert.deepEqual(lambda.range.end, { line: 1, character: 19 });
-  assert.equal(abstraction.message, 'Abstraction');
-  assert.deepEqual(abstraction.range.start, { line: 1, character: 6 });
+  assert.equal(lambda.name, 'Lambda');
+  assert.equal(lambda.id, 'lambda');
+  assert.deepEqual(lambda.instances[0].range.start, { line: 1, character: 13 });
+  assert.deepEqual(lambda.instances[0].range.end, { line: 1, character: 19 });
+  assert.equal(abstraction.name, 'Abstraction');
+  assert.deepEqual(abstraction.instances[0].range.start, { line: 1, character: 6 });
   assert.equal(findings.size, 1);
   const refreshed = once(events, 'published');
   edit('\n' + original + 'const next = y => y * 2;');
   assert.equal(findings.has(document.uri), false);
   const [, local] = await refreshed;
-  assert.deepEqual(local.map(d => d.range.start.line), [2, 3]);
-  assert.ok(local.every(d => d.code === 'lambda' && d.message === lambda.message));
+  assert.deepEqual(local[0].instances.map(d => d.range.start.line), [2, 3]);
+  assert.ok(local.length === 1 && local[0].id === 'lambda');
   const cleared = once(events, 'published');
   edit('const value = 0;');
   assert.deepEqual((await cleared)[1], []);
@@ -203,12 +213,19 @@ test('opening a source editor publishes concept diagnostics and refreshes verifi
   window.tabGroups.all[0].tabs = [];
   listeners.tabs({ closed: [tab] });
   assert.equal(findings.size, 0);
-  // An edit during extraction must not resurrect locations from the open snapshot.
-  text = original;
+  // The same content can reuse discovery after a close and reopen.
+  edit(original);
   const reopened = once(events, 'published');
   listeners.visible([editor]);
+  assert.deepEqual((await reopened)[1], initial);
+  assert.equal(fetchMock.mock.callCount(), 1);
+  listeners.close(document);
+  // A new snapshot is discovered again. Editing it in flight must not resurrect stale ranges.
+  edit(original + ' ');
+  const updated = once(events, 'published');
+  listeners.visible([editor]);
   edit('\n' + original);
-  assert.deepEqual((await reopened)[1].map(d => d.range.start.line), [2]);
+  assert.deepEqual((await updated)[1][0].instances.map(d => d.range.start.line), [2]);
   assert.equal(fetchMock.mock.callCount(), 2);
   listeners.close(document);
   const failed = once(events, 'notification');
@@ -219,6 +236,81 @@ test('opening a source editor publishes concept diagnostics and refreshes verifi
   assert.equal(log.mock.callCount(), 0);
   assert.equal(errorLog.mock.callCount(), 0);
   for (const disposable of context.subscriptions) disposable.dispose();
+});
+
+test('a broad function match leaves inner sidebar statements eligible for a focused coverage review', async t => {
+  const source = await readFile(path.join(__dirname, '../examples/sidebar.js'), 'utf8');
+  const lines = source.split(/\r?\n/);
+  const at = quote => anchor(lines.findIndex(line => line.includes(quote)), quote);
+  const { events, start, context } = editorFixture(source);
+  const requests = [];
+  const declaration = {
+    id: 'concept.function-declaration', name: 'Function declaration', category: 'language',
+    rule: { kind: 'function_declaration' }, anchors: [at('function render()')]
+  };
+  const hitTest = {
+    id: 'concept.hit-testing', name: 'Hit testing', category: 'domain',
+    rule: null, anchors: [at('renderer.idAt')]
+  };
+  const transform = {
+    id: 'concept.coordinate-transformation', name: 'Coordinate transformation', category: 'computing',
+    rule: null, anchors: [at('window.devicePixelRatio'), at('event.offsetX * scale')]
+  };
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    requests.push(JSON.parse(JSON.parse(options.body).input));
+    return apiOutput(requests.length === 1 ? [declaration] : [hitTest, transform]);
+  });
+  const first = once(events, 'published');
+  start();
+  t.after(() => context.subscriptions.forEach(subscription => subscription.dispose()));
+  const [, initial] = await first;
+  const [, expanded] = await once(events, 'published');
+  assert.ok(initial.every(d => d.id === declaration.id));
+  assert.equal(requests.length, 2);
+  const review = requests[1].review;
+  assert.deepEqual(review.existingConcepts, [{ id: declaration.id, category: 'language' }]);
+  assert.ok(review.uncoveredLines.includes(at('renderer.idAt').line));
+  assert.ok(review.uncoveredLines.includes(at('window.devicePixelRatio').line));
+  assert.ok(!review.uncoveredLines.includes(at('function render()').line));
+  assert.ok(!review.uncoveredLines.includes(at('// Wheel zoom').line));
+  assert.deepEqual(new Set(expanded.map(d => d.id)), new Set([declaration.id, hitTest.id, transform.id]));
+  const overlapping = expanded.filter(c => c.instances.some(d => d.range.start.line === at('renderer.idAt').line));
+  assert.ok(overlapping.some(d => d.name === hitTest.name));
+  assert.ok(overlapping.some(d => d.name === transform.name));
+});
+
+test('a syntax-only result triggers a depth review even at full coverage and survives a review failure', async t => {
+  const { events, findings, document, start, context } = editorFixture('const a = 1;\nconst b = a;');
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    requests.push(JSON.parse(JSON.parse(options.body).input));
+    if (requests.length > 1) return { ok: false, status: 429 };
+    return apiOutput([{
+      id: 'concept.variable-binding', name: 'Variable binding', category: 'language',
+      rule: { kind: 'lexical_declaration' }, anchors: [anchor(0, 'const a')]
+    }]);
+  });
+  const warned = once(events, 'warning');
+  const analysis = start();
+  const phases = [analysis.getState(document).phase];
+  analysis.onDidChange(doc => phases.push(analysis.getState(doc)?.phase));
+  t.after(() => context.subscriptions.forEach(subscription => subscription.dispose()));
+  assert.match((await warned)[0], /coverage review.*HTTP 429/);
+  assert.deepEqual(requests[1].review.uncoveredLines, []);
+  assert.equal(findings.get(document.uri).concepts[0].instances.length, 2);
+  assert.equal(phases[0], 'discovering');
+  assert.ok(phases.includes('reviewing'));
+  assert.equal(phases.at(-1), undefined);
+});
+
+test('coverage counts verified starting lines and skips standalone comments and delimiters', async () => {
+  const lines = ['#include <math.h>', '', '/* about the calculation', '   continued */', 'int clamp(int x) {',
+    '  return x < 0 ? 0 : x;', '}', '/* explanation */ int floor = 0;'];
+  const report = await buildReport({
+    file: 'sample.c', lines, version: 1, astLanguage: 'c', signal: controller.signal,
+    concepts: [{ id: 'branching', name: 'Branching', rule: null, anchors: [anchor(5, 'x < 0'), anchor(7, 'missing')] }]
+  });
+  assert.deepEqual(report.coverage, { substantiveLines: 4, coveredLines: 1, uncoveredLines: [0, 4, 7] });
 });
 
 test('API failures produce actionable errors without echoing provider content', async t => {

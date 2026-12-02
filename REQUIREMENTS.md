@@ -1,0 +1,33 @@
+# Implementation Explainer requirements
+
+Implementation Explainer helps a developer answer two questions about the code they are reading. Which concepts occur here? How does this particular occurrence work? The current scope is a single-root workspace.
+
+## Implemented
+
+| Feature | Required behavior |
+| --- | --- |
+| Discovery on file open | Analyze the current buffer when a supported source file becomes visible in VS Code. Identify language constructs, computing principles, and domain knowledge. Allow several concepts to apply to the same expression. |
+| Model access and credentials | Use the OpenAI Responses API with the paid API key and a recent Terra model, currently `gpt-6.1-terra`. Read `OpenAPI-token.secret` from the containing workspace folder, falling back to the extension folder. Exclude credential files from discovery and skip requests whose source contains the configured key. |
+| Concept matching | Group occurrences under stable concept IDs. Support concepts beyond the built-in catalog. Prefer reusable ast-grep AST patterns or node kinds and verify them against the opened buffer. When a rule cannot establish the finding, accept an exact source quote that can be located in the buffer. |
+| Linter report | Produce versioned JSON in memory with the document URI, document version, path, coverage, concepts, and directed relations with source evidence. Each concept has an ID, name, category, matcher (possibly null), and instances with file paths and ranges. Paths are workspace-relative where possible. Ranges use zero-based lines and UTF-16 offsets with an exclusive end. |
+| Coverage | Aim to explain nearly all substantive lines. Publish verified findings from the first discovery request. If coverage is below 90%, or a file with multiple substantive lines has only language-level findings, allow one focused discovery review. Count the starting lines of verified quotes and matches so a function declaration alone cannot account for its entire body. Retain the initial findings if the review fails. |
+| Editor feedback | Mark each line where an occurrence starts with one gutter glyph. Right-clicking its line number offers **Choose Concept on This Line…**, which lists occurrences intersecting that line, including overlapping concepts. Keep concept findings out of Problems and the console. Show analysis failures in the UI. On edits, rerun verified AST rules locally and discard findings that depended solely on an old quote. |
+| Discovery status | Show progress for the active file during discovery, coverage review, and local rematching. On completion, display the number of distinct concepts, including zero. Clicking the count opens the file map. |
+| Concept map for one file | Display concepts and labeled, directed relations in a map beside the source. Accept relations with two verified endpoints and a locatable evidence quote. Selecting a node reveals its first occurrence in source order and opens its full explanation in the Secondary Side Bar. Selecting a relationship’s line link reveals its supporting code. Opening the map reads the current report locally. |
+| Map layout | Lay out a connected, crossing-free subgraph within each connected component, add further edges while they fit, and route the remaining crossings as visually distinct exceptions. Include isolated nodes. |
+| Lazy explanation | Keep discovery and explanation generation separate. Hovering lists the concepts at that position locally. Selecting **Explain**, or running **Explain Concept at Cursor**, requests an explanation for the selected concept and exact occurrence. Offer a choice when ranges overlap. The optional coverage review belongs to discovery. |
+| Explanation quality | Teach how the mechanism works, why it matters, and a relevant consequence or tradeoff. Include a worked example that follows actual values, calls, or decisions at the selected occurrence through to an observable outcome. Ground the walkthrough in the surrounding code. |
+| Reading surface | Display the full explanation and walkthrough in the **Secondary Side Bar**, with the concept name, file, and range. Keep it visible as the developer navigates. Show generation progress and a cancel action. Indicate when the source has changed and prevent late responses from replacing the current selection. |
+| Session caching | Cache discovery by document URI, language, and source content. Cache explanations by that snapshot, concept ID, and range. Share a pending request for repeated selections of the same occurrence. Keep caches bounded and in memory for the session. Occurrences need no identity or history across revisions. |
+
+## Planned
+
+| Feature | Required behavior |
+| --- | --- |
+| Concept map across files | Extend the file-level map to multiple files. Use shared concept IDs to collect occurrences and source evidence to support relations that cross file boundaries. |
+| Project-specific expertise profile | Provide a small form for the developer to select an independent level in **programming languages**, **programming theory**, **domain knowledge**, and **project-specific technologies**. Each field offers **novice**, **experienced**, and **expert**. Scope the selections to the developer and project. The proposed home is an **Explainer Profile** view in the **Primary Side Bar**. |
+| Personalized explanations | Use the selected project profile in explanation requests. Adjust the depth and terminology to the relevant expertise areas. A profile change applies to the next explanation and its cache key. The same discovery results can serve all expertise levels. |
+
+## Design choices still open
+
+- For the profile form, automatic saving and separate ratings for individual languages are proposals.

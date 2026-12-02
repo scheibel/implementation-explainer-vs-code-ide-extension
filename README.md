@@ -1,17 +1,23 @@
 # Implementation Explainer
 
-Implementation Explainer analyzes source files as you open them in VS Code. It sends the opened buffer to GPT-6.1 Terra, verifies the reported concepts against the source, and shows an informational diagnostic at each occurrence. Hover over a marked range to read its explanation, or select a finding in the **Problems** panel to jump to the code. [Upstream template](https://github.com/scheibel/vs-code-ide-extension-test)
+Implementation Explainer discovers concepts in opened source files with GPT-6.1 Terra and verifies their locations locally. Selecting a concept requests a full explanation of that occurrence in the **Secondary Side Bar**. [Upstream template](https://github.com/scheibel/vs-code-ide-extension-test)
 
 ## Run locally
 
 1. Open this folder in desktop VS Code 1.106 or later and run **npm ci** with Node.js 20.3 or later to install ast-grep for your platform.
 2. Put the paid OpenAI API key on one line in **OpenAPI-token.secret** in the analyzed workspace folder or the extension folder. A workspace key takes precedence. The file is excluded from Git and extension packages.
 3. Select **Run Implementation Explainer** in **Run and Debug** and press **F5**.
-4. Open a source file in the Extension Development Host. Look for **Implementation Explainer** findings in the **Problems** panel. Each diagnostic shows the concept name, explanation, and ID. VS Code displays analysis failures as notifications.
+4. Open a source file. The status bar shows discovery progress, then the number of distinct concepts. Click the count to open the file map beside the source.
+5. Click a map node to jump to its first occurrence and open the explanation in the **Secondary Side Bar**. Relationship arrows indicate direction. Dashed links can cross other links. The **Relationships** list names each connection and links to the line that demonstrates it.
+6. To explain a particular occurrence, right-click a marked **line number** and select **Choose Concept on This Line…**. The picker shows names and source ranges for concepts on that line. You can also hover over an expression and select **Explain**, or run **Explain Concept at Cursor** from the Command Palette.
+
+Discovery requests concept names, categories, AST matchers, and evidence across language constructs, computing principles, and domain knowledge. It publishes the first verified locations immediately and may request one coverage review for gaps or syntax-only findings. The gutter, map, and hover read the report locally. Selecting a concept requests a teaching paragraph and worked example for that occurrence. The explanation stays open as you navigate and offers **Cancel Explanation** during generation.
 
 ## Linter output
 
-The linter consumes the JSON report in memory. Each report includes the schema version, document URI, document version, and concepts. Each concept carries an ID, a display name, a short explanation, a matcher, and the current instances. Common concepts have fixed catalog IDs such as **lambda** and **event-listener**. Terra names additional concepts by their conventional name or qualified public API, such as **concept.binary-search**. Instance paths are relative to the containing workspace folder. Standalone files use their basename and can be located by the report’s document URI. Range positions use zero-based lines and UTF-16 character offsets, with an exclusive end.
+The linter consumes the discovery JSON in memory. Each report includes the schema version, document URI, document version, concepts, relations, and line coverage. Each directed relation records two concept IDs (`from` and `to`), a verb phrase in `label`, and a verified `evidence` path and range. Each concept carries an ID, display name, category, matcher, and current instances. Common concepts have fixed catalog IDs such as **lambda** and **event-listener**. Terra can also name concepts beyond the catalog, such as **concept.binary-search**. Instance paths are relative to the containing workspace folder. Standalone files use their basename and can be located by the report’s document URI. Range positions use zero-based lines and UTF-16 character offsets, with an exclusive end.
+
+Coverage counts lines where a verified source quote or AST match starts. This keeps a function declaration from counting its entire body as explained. The line count skips blanks, standalone delimiters, and common comment forms. It is an estimate used to direct the review.
 
 A linter can reuse the following matcher against any JavaScript file with ast-grep. The rule matches calls across changes to the receiver, event name, or callback.
 
@@ -23,7 +29,7 @@ A linter can reuse the following matcher against any JavaScript file with ast-gr
 }
 ```
 
-The extension checks structural patterns and node kinds locally for languages including JavaScript, TypeScript, Python, Go, and Rust. Edits rerun verified AST matchers on the current buffer without another model request. Concepts identified only by an exact source excerpt have a null matcher. Their diagnostics expire when the file changes. Closing the last tab for a file and reopening it requests a fresh analysis of all concepts. The extension keeps no analysis history.
+Edits rerun verified AST matchers locally. Findings and relationships based on quoted evidence expire when the buffer changes. The gutter and any open map update to the rematched locations. Concept findings stay out of the Problems panel. Within a VS Code session, reopening identical content can reuse discovery. Repeated selections of the same occurrence share a pending request or reuse its completed explanation. The bounded in-memory caches distinguish files, languages, and source contents. Editing the surrounding code also changes the explanation cache key.
 
 ## Development
 
