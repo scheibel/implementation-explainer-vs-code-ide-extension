@@ -1,15 +1,15 @@
 const vscode = require('vscode');
-const { registerWordDiagnostics } = require('./wordDiagnostics');
+const { registerConceptAnalysis } = require('./conceptAnalysis');
 
 function activate(context) {
-  const hint = new vscode.TreeItem('Hover over a highlighted word');
+  const hint = new vscode.TreeItem('Hover over a marked concept to read its explanation');
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('implementationExplainer.explorer', {
       getChildren: parent => parent ? [] : [hint],
       getTreeItem: element => element
     })
   );
-  registerWordDiagnostics(context);
+  registerConceptAnalysis(vscode, context);
 }
 
 module.exports = { activate };
