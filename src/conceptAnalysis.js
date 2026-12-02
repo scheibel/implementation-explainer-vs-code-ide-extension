@@ -2,6 +2,7 @@ const path = require('node:path');
 const { astLanguages, isSourceFile, buildReport } = require('./conceptReport');
 const { extractConcepts } = require('./terra');
 const { snapshotKey, SessionCache } = require('./sessionCache');
+const { readProfile } = require('./profile');
 
 async function sourceToken(vscode, document, extensionUri, source) {
   const folder = vscode.workspace.getWorkspaceFolder(document.uri);
@@ -23,7 +24,7 @@ async function sourceToken(vscode, document, extensionUri, source) {
   throw new Error('Place the API key in OpenAPI-token.secret in the workspace or extension folder.');
 }
 
-function registerConceptAnalysis(vscode, context) {
+function registerConceptAnalysis(vscode, context, getProfile = readProfile) {
   const { window, workspace } = vscode;
   const changes = new vscode.EventEmitter();
   const opened = new Map();
@@ -89,7 +90,8 @@ function registerConceptAnalysis(vscode, context) {
     changes.fire(document);
     try {
       const source = document.getText();
-      const key = snapshotKey(document, source);
+      const { request: settings } = getProfile();
+      const key = JSON.stringify([snapshotKey(document, source), settings]);
       const cached = discoveryCache.get(key);
       if (cached) {
         applyReport(document, state, { ...cached, documentVersion: version });
@@ -102,8 +104,8 @@ function registerConceptAnalysis(vscode, context) {
       }
       const token = await sourceToken(vscode, document, context.extensionUri, source);
       controller.signal.throwIfAborted();
-      const request = { token, languageId, astLanguage, lines };
-      const passSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
+      const request = { token, languageId, astLanguage, lines, settings };
+      const passSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(settings.timeoutSeconds * 1000)]);
       const signal = passSignal();
       const concepts = await extractConcepts({ ...request, signal });
       // Both passes examine the same immutable buffer, so shared rules only need one AST search.

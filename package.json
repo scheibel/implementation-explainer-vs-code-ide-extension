@@ -21,6 +21,9 @@
   ],
   "contributes": {
     "viewsContainers": {
+      "activitybar": [
+        { "id": "implementation-explainer-profile", "title": "Explainer Profile", "icon": "media/explanation.svg" }
+      ],
       "secondarySidebar": [
         { "id": "implementation-explainer", "title": "Implementation Explainer", "icon": "media/explanation.svg" }
       ]
@@ -43,6 +46,9 @@
       ]
     },
     "views": {
+      "implementation-explainer-profile": [
+        { "id": "implementationExplainer.profile", "name": "Explainer Profile", "type": "webview" }
+      ],
       "implementation-explainer": [
         { "id": "implementationExplainer.explanation", "name": "Explanation", "type": "webview" }
       ],

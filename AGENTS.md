@@ -13,19 +13,21 @@ This repository contains a desktop VS Code extension written in CommonJS JavaScr
 | [src/explanations.js](src/explanations.js) and [src/explanationView.js](src/explanationView.js) | Resolve gutter links and keyboard selections against the current report, manage pending requests, and render snippets, tables, flow diagrams, and related links in the Secondary Side Bar. Breadcrumbs retain the exact targets and completed explanations along the current path. |
 | [src/conceptGutter.js](src/conceptGutter.js) | Maintain one collapsed, read-only VS Code comment thread per marked line. Clicking its gutter icon reveals links to verified occurrences. |
 | [src/conceptEditor.js](src/conceptEditor.js) and [src/conceptMap.js](src/conceptMap.js) | Display discovery status, resolve line and map selections against the current report, and lay out the file map. Map navigation uses a single allowlisted command in a script-free webview. |
+| [src/profile.js](src/profile.js) and [src/profileView.js](src/profileView.js) | Define request defaults, validate and persist workspace-local preferences, and render the script-free **Explainer Profile** form in the Primary Side Bar. |
 | [src/sessionCache.js](src/sessionCache.js) | Build snapshot keys from URI, language, and a content hash, and bound the session caches. |
 
 ## Contracts to preserve
 
 - Opening a file can trigger discovery and a coverage review. The gutter and file map read the current report locally. Selecting a map node or choosing an occurrence can incur a request for teaching text.
 - Keep occurrence ranges zero-based, UTF-16, and end-exclusive through matching, gutter selection, and map navigation. Convert to one-based positions for the displayed source location.
-- Before publishing asynchronous results, check document version, cancellation, and the active selection as appropriate. Cached explanations belong to a specific snapshot, concept, and range.
+- Before publishing asynchronous results, check document version, cancellation, and the active selection as appropriate. Cached and pending explanations belong to a specific snapshot, concept, range, expertise profile, and request configuration. Validate saved breadcrumbs against that key. Discovery uses only the request settings and shares a snapshot across its coverage review.
 - Use the existing credential lookup and source filters on model request paths. Keep the real key out of source payloads, logs, test fixtures, and extension packages. The webview escapes model text and runs with scripts disabled. Build explanation links locally and validate each against the current sidebar page and source snapshot.
 
 ## Development and verification
 
 Use Node.js 20.3 or later and desktop VS Code 1.106 or later. Run `npm ci` to install the platform-specific ast-grep binary, then `npm test` to run the Node test suite. The extension runs directly from its JavaScript entry point.
 
+- Profile tests cover form actions, validation, workspace persistence, and recovery after a failed save. [Profile tests](test/profile.test.js)
 - Discovery tests exercise the real parser, source filters, Unicode ranges, coverage review, caching, and edit behavior. [Discovery tests](test/conceptAnalysis.test.js)
 - Map tests cover source-evidenced relations, the crossing-free layout, status updates, gutter thread updates and links, and stale navigation. [Map tests](test/conceptMap.test.js)
 - Explanation tests cover explicit selections, overlapping occurrences, request sharing, cancellation, stale responses, cache reuse, rich sidebar rendering, related links, and breadcrumb navigation. They use mocked model responses and synthetic credentials. [Explanation tests](test/explanations.test.js)

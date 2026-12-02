@@ -2,8 +2,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { setImmediate: tick } = require('node:timers/promises');
 const { registerExplanations } = require('../src/explanations');
+const { readProfile, createProfileStore } = require('../src/profile');
 
-function fixture(t) {
+function fixture(t, getProfile) {
   const uri = { toString: () => 'file:///sample.js' };
   let source = 'const f = x => x;\nf(1);';
   const document = {
@@ -57,7 +58,7 @@ function fixture(t) {
     }
   };
   const context = { extensionUri: uri, subscriptions: [] };
-  registerExplanations(vscode, context, doc => doc.version === report.documentVersion ? report : undefined);
+  registerExplanations(vscode, context, doc => doc.version === report.documentVersion ? report : undefined, getProfile);
   t.after(() => context.subscriptions.forEach(item => item.dispose()));
   const requests = [];
   t.mock.method(globalThis, 'fetch', (_url, options) => new Promise(resolve => {
@@ -93,7 +94,7 @@ test('explicit selection shares one request and the panel reuses cached text', a
   const { body } = f.requests[0];
   assert.equal(body.text.format.name, 'concept_explanation');
   assert.deepEqual(JSON.parse(body.input), { languageId: 'javascript', source: f.document.getText(),
-    concept: { id: 'lambda', name: 'lambda', category: 'language' }, range: f.range, availableConcepts: [{ id: 'callback', name: 'callback', range: f.range }], relations: [] });
+    concept: { id: 'lambda', name: 'lambda', category: 'language' }, range: f.range, availableConcepts: [{ id: 'callback', name: 'callback', range: f.range }], relations: [], developerExpertise: readProfile().expertise });
   f.requests[0].finish();
   await Promise.all([one, duplicate]);
   assert.match(f.view.webview.html, /A function &lt;value&gt;/);
@@ -282,4 +283,44 @@ test('invalid optional visuals leave the explanation usable and an independent s
   await f.navigate(oldCrumb);
   assert.match(f.view.webview.html, /<h1>callback<\/h1>/);
   assert.equal(f.requests.length, 2);
+});
+
+test('expertise and model settings partition pending, cached and breadcrumb explanations', async t => {
+  const store = createProfileStore({ get() {}, async update() {} });
+  const f = fixture(t, store.get);
+  const a = f.explain(f.target('lambda'));
+  await tick();
+  f.requests[0].finish('Initial reader', { related: [{ id: 'callback', reason: 'Used here.' }] });
+  await a;
+  const b = f.navigate(actions(f.view)[0]);
+  await tick();
+  f.requests[1].finish('Initial callback');
+  await b;
+  const [back] = actions(f.view);
+  await store.set('expertise', 'domainKnowledge', 'novice');
+  await store.set('expertise', 'programmingLanguages', 'expert');
+  assert.equal(f.requests.length, 2);
+  const tailored = f.navigate(back);
+  await tick();
+  const body = f.requests[2].body;
+  assert.deepEqual(JSON.parse(body.input).developerExpertise, {
+    programmingLanguages: 'expert', programmingTheory: 'experienced',
+    domainKnowledge: 'novice', projectTechnologies: 'experienced'
+  });
+  assert.match(body.instructions, /Apply each rating independently/);
+  await store.set('request', 'serviceTier', 'fast');
+  await store.set('request', 'mode', 'pro');
+  await store.set('request', 'maxOutputTokens', 10000);
+  const revised = f.explain(f.target('lambda'));
+  await tick();
+  assert.ok(f.requests[2].signal.aborted);
+  assert.equal(f.requests[3].body.service_tier, 'fast');
+  assert.equal(f.requests[3].body.reasoning.mode, 'pro');
+  assert.equal(f.requests[3].body.max_output_tokens, 10000);
+  f.requests[2].finish('Superseded settings');
+  f.requests[3].finish('Tailored walkthrough');
+  await Promise.all([tailored, revised]);
+  await f.explain(f.target('lambda'));
+  assert.equal(f.requests.length, 4);
+  assert.match(f.view.webview.html, /Tailored walkthrough/);
 });

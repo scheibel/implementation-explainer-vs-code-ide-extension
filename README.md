@@ -17,6 +17,25 @@ The gutter uses read-only VS Code comment threads. They also appear in the **Com
 
 Discovery requests concept names, categories, AST matchers, and evidence across language constructs, computing principles, and domain knowledge. It publishes the first verified locations immediately and may request one coverage review for gaps or syntax-only findings. The gutter and map read the report locally. Selecting a concept requests an explanation, a worked example, and relevant connections for that occurrence. Related explanations load when you follow their links. The explanation stays open as you navigate and offers **Cancel Explanation** during generation.
 
+## Explainer Profile
+
+Open **Explainer Profile** from the Activity Bar in the Primary Side Bar. Expand a field and choose a value. Each selection saves automatically in VS Code’s local storage for this workspace. The numeric fields also offer **Enter a value…** for a custom limit.
+
+Under **Developer expertise**, choose **Novice**, **Experienced**, or **Expert** independently for programming languages, programming theory, domain knowledge, and project-specific technologies. All four start at **Experienced**. For example, an experienced programmer learning the project's domain can request an expert treatment of language details and a novice introduction to domain terms. The next explanation uses these levels, including explanations opened through related links or breadcrumbs.
+
+The **Model requests** section starts with the following defaults.
+
+| Control | Default |
+| --- | --- |
+| Reasoning effort | Low |
+| Reasoning mode | Standard |
+| Output verbosity | Low |
+| Processing tier | Standard |
+| Output token limit | 8,192 per request, including reasoning tokens |
+| Timeout | 120 seconds per request |
+
+Discovery and its optional coverage review share one snapshot of these settings. Explanations use the settings saved at selection time. Choose **Fast (premium)** to request paid fast processing. For large files that exhaust the output limit, raise the limit and reopen the file to run discovery again.
+
 ## Linter output
 
 The linter consumes the discovery JSON in memory. Each report includes the schema version, document URI, document version, concepts, relations, and line coverage. Each directed relation records two concept IDs (`from` and `to`), a verb phrase in `label`, and a verified `evidence` path and range. Each concept carries an ID, display name, category, matcher, and current instances. Common concepts have fixed catalog IDs such as **lambda** and **event-listener**. Terra can also name concepts beyond the catalog, such as **concept.binary-search**. Instance paths are relative to the containing workspace folder. Standalone files use their basename and can be located by the report’s document URI. Range positions use zero-based lines and UTF-16 character offsets, with an exclusive end.

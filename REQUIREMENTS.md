@@ -21,16 +21,17 @@ Implementation Explainer helps a developer answer two questions about the code t
 | Richer explanations | Show the exact selected source alongside the walkthrough. When a visual clarifies the example, render a captioned table of values or a labeled flow diagram from structured explanation data. |
 | Related concept links | Name related concepts in the explanation, link their names, and describe each connection. Limit destinations to verified concepts in the current file. When a concept has several occurrences, use the occurrence nearest the selection. Open the linked explanation on demand or reuse its cached result. |
 | Explanation breadcrumbs | Show the path from the original occurrence through linked explanations. Selecting an earlier breadcrumb restores that explanation and its exact editor selection. An independent selection starts a new path. Source edits or closure disable links from the old snapshot. |
-| Session caching | Cache discovery by document URI, language, and source content. Cache explanations by that snapshot, concept ID, and range. Share a pending request for repeated selections of the same occurrence. Keep caches bounded and in memory for the session. Occurrences need no identity or history across revisions. |
+| Project-specific expertise profile | Provide an **Explainer Profile** form in the Primary Side Bar. Store choices locally for the developer and workspace. Save each change automatically. Programming languages, programming theory, domain knowledge, and project-specific technologies each support **novice**, **experienced**, and **expert** and initially use **experienced**. |
+| Model request configuration | Use low reasoning effort, standard reasoning mode, low output verbosity, standard processing, an 8,192-token budget, and a 120-second timeout per request by default. Allow the developer to configure all six settings in the same form. Discovery and its coverage review share a snapshot. |
+| Personalized explanations | Apply the four expertise levels independently to the relevant terminology, examples, and depth of every on-demand explanation. A saved change applies to the next selection, including related links and breadcrumbs. Editing the form itself incurs no model request. |
+| Session caching | Cache discovery by document URI, language, source content, and request settings. Cache explanations by that snapshot, concept ID, range, and developer expertise. Share a pending request for repeated selections of the same occurrence. Keep caches bounded and in memory for the session. Occurrences need no identity or history across revisions. |
 
 ## Planned
 
 | Feature | Required behavior |
 | --- | --- |
 | Concept map across files | Extend the file-level map to multiple files. Use shared concept IDs to collect occurrences and source evidence to support relations that cross file boundaries. |
-| Project-specific expertise profile | Provide a small form for the developer to select an independent level in **programming languages**, **programming theory**, **domain knowledge**, and **project-specific technologies**. Each field offers **novice**, **experienced**, and **expert**. Scope the selections to the developer and project. The proposed home is an **Explainer Profile** view in the **Primary Side Bar**. |
-| Personalized explanations | Use the selected project profile in explanation requests. Adjust the depth and terminology to the relevant expertise areas. A profile change applies to the next explanation and its cache key. The same discovery results can serve all expertise levels. |
 
 ## Design choices still open
 
-- For the profile form, automatic saving and separate ratings for individual languages are proposals.
+- Separate expertise ratings for individual programming languages remain a proposal.

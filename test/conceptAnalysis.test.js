@@ -4,6 +4,7 @@ const { EventEmitter, once } = require('node:events');
 const { readFile } = require('node:fs/promises');
 const path = require('node:path');
 const { registerConceptAnalysis } = require('../src/conceptAnalysis');
+const { readProfile } = require('../src/profile');
 const { buildReport, isSourceFile } = require('../src/conceptReport');
 const { extractConcepts } = require('../src/terra');
 
@@ -145,8 +146,8 @@ function editorFixture(original = '// 🦊\r\nconst read = x => x;\r\n') {
     document.version++;
     listeners.change({ document, contentChanges: [{ text }] });
   }
-  function start() {
-    const analysis = registerConceptAnalysis(vscode, context);
+  function start(getProfile) {
+    const analysis = registerConceptAnalysis(vscode, context, getProfile);
     analysis.onDidChange(doc => {
       const report = analysis.getReport(doc);
       if (!report) findings.delete(doc.uri);
@@ -169,6 +170,11 @@ test('opening a source editor publishes a concept report and refreshes verified 
     assert.equal(options.headers.Authorization, 'Bearer ' + key);
     const body = JSON.parse(options.body);
     assert.equal(body.model, 'gpt-6.1-terra');
+    assert.deepEqual(body.reasoning, { effort: 'low', mode: 'standard' });
+    assert.equal(body.text.verbosity, 'low');
+    assert.equal(body.max_output_tokens, 8192);
+    assert.equal(body.service_tier, 'default');
+    assert.equal(JSON.parse(body.input).developerExpertise, undefined);
     assert.equal(body.text.format.strict, true);
     assert.equal(body.text.format.name, 'source_concepts');
     assert.ok(!body.text.format.schema.properties.concepts.items.properties.explanation);
@@ -320,7 +326,51 @@ test('API failures produce actionable errors without echoing provider content', 
   mock.mock.mockImplementation(async () => ({ ok: true, json: async () => ({ status: 'incomplete' }) }));
   await assert.rejects(extractConcepts(input), /did not complete/);
   mock.mock.mockImplementation(async () => ({ ok: true, json: async () => ({
+    status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }
+  }) }));
+  await assert.rejects(extractConcepts(input), /output token limit.*Explainer Profile/);
+  mock.mock.mockImplementation(async () => ({ ok: true, json: async () => ({
     status: 'completed', output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'private' }] }]
   }) }));
   await assert.rejects(extractConcepts(input), /declined/);
+});
+
+test('both discovery passes use one request configuration and expertise does not partition discovery', async t => {
+  const { start, listeners, context, editor, document } = editorFixture('f();\ng();');
+  let profile = readProfile({ request: { effort: 'medium', verbosity: 'high', timeoutSeconds: 37, maxOutputTokens: 12345 } });
+  const calls = [], timeouts = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => { timeouts.push(ms); return timeout(ms); });
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    return apiOutput([]);
+  });
+  const analysis = start(() => profile);
+  t.after(() => context.subscriptions.forEach(subscription => subscription.dispose()));
+  function completed() {
+    return new Promise(resolve => {
+      const listener = analysis.onDidChange(doc => {
+        const state = analysis.getState(doc);
+        if (state?.report && !state.phase) { listener.dispose(); resolve(); }
+      });
+    });
+  }
+  await completed();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(timeouts, [37000, 37000]);
+  assert.ok(calls.every(call => call.reasoning.effort === 'medium' && call.text.verbosity === 'high' &&
+    call.max_output_tokens === 12345 && !Object.hasOwn(JSON.parse(call.input), 'developerExpertise')));
+  async function reopen() {
+    listeners.close(document);
+    const ready = completed();
+    listeners.visible([editor]);
+    await ready;
+  }
+  profile = readProfile({ ...profile, expertise: { domainKnowledge: 'expert' } });
+  await reopen();
+  assert.equal(calls.length, 2);
+  profile = readProfile({ ...profile, request: { ...profile.request, effort: 'high' } });
+  await reopen();
+  assert.equal(calls.length, 4);
+  assert.ok(calls.slice(2).every(call => call.reasoning.effort === 'high'));
 });

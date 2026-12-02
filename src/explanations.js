@@ -3,6 +3,7 @@ const { comparePositions } = require('./conceptReport');
 const { explainOccurrence } = require('./terra');
 const { snapshotKey, SessionCache } = require('./sessionCache');
 const { registerExplanationView, navigationCommand } = require('./explanationView');
+const { readProfile } = require('./profile');
 
 const explainCommand = 'implementationExplainer.explain';
 
@@ -53,7 +54,7 @@ function relatedChoices(vscode, document, report, selectedId, selectedRange) {
   return choices;
 }
 
-function registerExplanations(vscode, context, getReport) {
+function registerExplanations(vscode, context, getReport, getProfile = readProfile) {
   const { window, workspace, commands } = vscode;
   const panel = registerExplanationView(vscode, context);
   const cache = new SessionCache(128);
@@ -76,7 +77,7 @@ function registerExplanations(vscode, context, getReport) {
 
   async function generate(job, document, source, input) {
     try {
-      const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(180_000)]);
+      const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(input.profile.request.timeoutSeconds * 1000)]);
       const token = await sourceToken(vscode, document, context.extensionUri, source);
       signal.throwIfAborted();
       const result = await explainOccurrence({ token, signal, source, languageId: document.languageId, ...input });
@@ -105,13 +106,14 @@ function registerExplanations(vscode, context, getReport) {
       return;
     }
     const source = document.getText();
-    const key = JSON.stringify([snapshotKey(document, source), concept.id, target.span]);
+    const profile = getProfile();
+    const key = JSON.stringify([snapshotKey(document, source), concept.id, target.span, profile]);
     const range = editorRange(vscode, instance.range);
     const related = relatedChoices(vscode, document, report, concept.id, range);
     const activeEditor = window.activeTextEditor;
     const originColumn = revealSource ? selection.column : activeEditor?.document === document && activeEditor.viewColumn;
     const column = originColumn || window.visibleTextEditors.find(editor => editor.document === document)?.viewColumn;
-    const info = { target, name: concept.name, location: report.path + ':' + formatRange(instance.range),
+    const info = { target, key, name: concept.name, location: report.path + ':' + formatRange(instance.range),
       snippet: document.getText(range), related, column };
     ancestors = parents;
     page++;
@@ -119,13 +121,13 @@ function registerExplanations(vscode, context, getReport) {
       pending?.controller.abort();
       pending = undefined;
     }
-    const result = saved ?? cache.get(key);
+    const result = saved?.key === key ? saved.result : cache.get(key);
     if (!result && !pending) {
       const { id, name, category } = concept;
       const relations = (report.relations ?? []).filter(r => r.from === id || r.to === id);
       pending = { key, controller: new AbortController() };
       pending.done = generate(pending, document, source, { concept: { id, name, category }, range: instance.range,
-        availableConcepts: [...related.values()], relations });
+        availableConcepts: [...related.values()], relations, profile });
     }
     display(result ? { ...info, result } : { ...info, message: 'Generating explanation…' });
     const reveal = revealSource && window.showTextDocument(document, { viewColumn: column, selection: range, preserveFocus: true });
@@ -158,13 +160,13 @@ function registerExplanations(vscode, context, getReport) {
       const target = { uri, version, id: choice.id, span: span(choice.range) };
       index = ancestors.findIndex(item => item.target.id === target.id && item.target.span === target.span);
       if (index < 0) {
-        const { name, target: parent, result } = selection;
-        return openOccurrence(target, [...ancestors, { name, target: parent, result }], true);
+        const { name, target: parent, result, key } = selection;
+        return openOccurrence(target, [...ancestors, { name, target: parent, result, key }], true);
       }
     }
     if (!Number.isInteger(index) || index < 0 || index >= ancestors.length) return;
     const entry = ancestors[index];
-    return openOccurrence(entry.target, ancestors.slice(0, index), true, entry.result);
+    return openOccurrence(entry.target, ancestors.slice(0, index), true, entry);
   }
 
   context.subscriptions.push(
