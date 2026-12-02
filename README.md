@@ -9,9 +9,13 @@ Implementation Explainer discovers concepts in opened source files with GPT-6.1 
 3. Select **Run Implementation Explainer** in **Run and Debug** and press **F5**.
 4. Open a source file. The status bar shows discovery progress, then the number of distinct concepts. Click the count to open the file map beside the source.
 5. Click a map node to jump to its first occurrence and open the explanation in the **Secondary Side Bar**. Relationship arrows indicate direction. Dashed links can cross other links. The **Relationships** list names each connection and links to the line that demonstrates it.
-6. To explain a particular occurrence, right-click a marked **line number** and select **Choose Concept on This Line…**. The picker shows names and source ranges for concepts on that line. You can also hover over an expression and select **Explain**, or run **Explain Concept at Cursor** from the Command Palette.
+6. Left-click the **comment bubble in the editor gutter** to expand the concepts on that line. Select a concept name to open its explanation in the Secondary Side Bar. Each name includes its source range so you can distinguish repeated occurrences. Click the bubble again to collapse the list. Keyboard users can run **Choose Concept on This Line…** or **Explain Concept at Cursor** from the Command Palette.
 
-Discovery requests concept names, categories, AST matchers, and evidence across language constructs, computing principles, and domain knowledge. It publishes the first verified locations immediately and may request one coverage review for gaps or syntax-only findings. The gutter, map, and hover read the report locally. Selecting a concept requests a teaching paragraph and worked example for that occurrence. The explanation stays open as you navigate and offers **Cancel Explanation** during generation.
+7. In the **Secondary Side Bar**, read the walkthrough beside its source snippet. A worked example can include a value table or a flow diagram. Follow a linked concept name to explore its occurrence in the file. Select an earlier name in the breadcrumb trail to return to its explanation and exact source selection.
+
+The gutter uses read-only VS Code comment threads. They also appear in the **Comments** view and follow the editor’s comment visibility setting. Source-text hover stays available for ordinary language information.
+
+Discovery requests concept names, categories, AST matchers, and evidence across language constructs, computing principles, and domain knowledge. It publishes the first verified locations immediately and may request one coverage review for gaps or syntax-only findings. The gutter and map read the report locally. Selecting a concept requests an explanation, a worked example, and relevant connections for that occurrence. Related explanations load when you follow their links. The explanation stays open as you navigate and offers **Cancel Explanation** during generation.
 
 ## Linter output
 

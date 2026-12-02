@@ -44,6 +44,7 @@ test('layout keeps a crossing-free connected backbone, routes a nonplanar graph,
 });
 
 function fixture() {
+  const listeners = [];
   const uri = { path: '/test/a.js', toString: () => 'file:///test/a.js' };
   const document = { uri, version: 3 };
   const a = concept('a', 1), b = concept('b', 1);
@@ -54,16 +55,16 @@ function fixture() {
     relations: [{ from: 'a', to: 'b', label: 'supplies input for', evidence: { range: range(2) } }] };
   const state = { phase: 'discovering' };
   const analysis = { getState: doc => doc === document && state, getReport: doc => doc === document && state.report,
-    onDidChange(fn) { this.changed = () => fn(document); return disposable; } };
+    onDidChange(fn) { listeners.push(fn); return disposable; },
+    changed() { listeners.forEach(fn => fn(document)); } };
   const disposable = { dispose() {} };
   const status = { ...disposable, show() { this.visible = true; }, hide() { this.visible = false; } };
   const panel = { webview: {}, onDidDispose() {}, ...disposable };
   const commands = new Map(), executed = [], selections = [], markers = [];
   const editor = { document, viewColumn: 1, selection: { active: { line: 2, character: 0 } },
-    setDecorations: (_decoration, ranges) => markers.push(ranges), revealRange() {} };
+    revealRange() {} };
   const window = {
     visibleTextEditors: [editor], activeTextEditor: editor, createStatusBarItem: () => status,
-    createTextEditorDecorationType: () => disposable, onDidChangeVisibleTextEditors: () => disposable,
     onDidChangeActiveTextEditor(fn) { this.activeChanged = fn; return disposable; },
     createWebviewPanel(_id, _title, _column, options) {
       assert.deepEqual(options.enableCommandUris, [mapLocationCommand]);
@@ -73,6 +74,17 @@ function fixture() {
     showTextDocument: async (_doc, opts) => { selections.push(opts.selection); return editor; }
   };
   const vscode = { window, workspace: { textDocuments: [document] }, Uri: { joinPath: () => uri, from: value => value },
+    comments: { createCommentController() { return { ...disposable, createCommentThread(uri, range, comments) {
+      const thread = { uri, range, comments, dispose() { markers.splice(markers.indexOf(this), 1); } };
+      markers.push(thread);
+      return thread;
+    } }; } },
+    CommentMode: { Preview: 0 }, CommentThreadCollapsibleState: { Collapsed: 0 },
+    MarkdownString: class {
+      value = '';
+      appendText(text) { this.value += text; }
+      appendMarkdown(markdown) { this.value += markdown; }
+    },
     Range: class { constructor(line, col, end, endCol) { this.start = { line, character: col }; this.end = { line: end, character: endCol }; } },
     StatusBarAlignment: { Right: 1 }, TextEditorRevealType: { InCenterIfOutsideViewport: 2 }, ViewColumn: { Beside: -2 },
     commands: { registerCommand(id, fn) { commands.set(id, fn); return disposable; },
@@ -89,8 +101,8 @@ test('discovery count opens a local map, node links reveal the first instance, a
   f.state.report = f.report;
   f.analysis.changed();
   assert.match(f.status.text, /spin.*Reviewing/);
-  assert.equal(f.markers.at(-1).length, 2);
-  assert.deepEqual(f.executed.at(-1).at(-1), [2, 3]);
+  assert.equal(f.markers.length, 2);
+  assert.deepEqual(f.executed.at(-1).at(-1).sort(), [2, 3]);
   f.state.phase = undefined;
   f.analysis.changed();
   assert.match(f.status.text, /2 concepts/);
@@ -117,7 +129,7 @@ test('discovery count opens a local map, node links reveal the first instance, a
   await click(links[0]);
   assert.equal(f.selections.length, 2);
   assert.doesNotMatch(f.panel.webview.html, /class="node"/);
-  assert.equal(f.markers.at(-1).length, 0);
+  assert.equal(f.markers.length, 0);
   f.state.report = { ...f.report, documentVersion: 4, concepts: [], relations: [] };
   f.state.phase = undefined;
   f.analysis.changed();
@@ -147,4 +159,37 @@ test('line-number action lists intersecting occurrences on the clicked line and 
   f.window.showQuickPick = async choices => { f.state.report = undefined; return choices[0]; };
   await pick({ uri: f.uri, lineNumber: 2 });
   assert.equal(f.selections.length, 1);
+});
+
+test('clickable gutter threads group exact occurrences, stay collapsed initially, and update in place', () => {
+  const f = fixture();
+  const wide = f.report.concepts[0].instances[0];
+  wide.range = { start: range(0).start, end: range(2).start };
+  f.report.concepts[0].instances.push({ range: range(1, 4, 6) });
+  f.state.report = f.report;
+  f.analysis.changed();
+  const thread = f.markers.find(t => t.range.start.line === 1);
+  function targets(t) {
+    return [...t.comments[0].body.value.matchAll(/\]\(command:implementationExplainer\.explain\?([^)]*)\)/g)]
+      .map(m => JSON.parse(decodeURIComponent(m[1]))[0]);
+  }
+  assert.equal(f.markers.length, 3);
+  assert.equal(thread.canReply, false);
+  assert.equal(thread.collapsibleState, 0);
+  assert.deepEqual(thread.comments[0].body.isTrusted.enabledCommands, ['implementationExplainer.explain']);
+  assert.deepEqual(targets(thread).map(t => [t.id, t.span]), [
+    ['a', '1,4,1,6'], ['b', '1,2,1,4'], ['a', '0,0,2,0']
+  ]);
+  assert.deepEqual(targets(f.markers.find(t => t.range.start.line === 2)).map(t => t.span), ['2,0,2,5']);
+  assert.ok(targets(thread).every(t => t.uri === f.uri.toString() && t.version === 3));
+  assert.ok(f.executed.every(([id]) => id === 'setContext'));
+  thread.collapsibleState = 1;
+  f.state.report = { ...f.report, concepts: [f.report.concepts[1]] };
+  f.analysis.changed();
+  assert.deepEqual(f.markers, [thread]);
+  assert.equal(thread.collapsibleState, 1);
+  assert.deepEqual(targets(thread).map(t => t.id), ['b']);
+  f.state.report = undefined;
+  f.analysis.changed();
+  assert.equal(f.markers.length, 0);
 });

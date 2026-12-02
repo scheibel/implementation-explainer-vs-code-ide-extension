@@ -1,6 +1,7 @@
 const path = require('node:path');
 const { choicesOnLine, span } = require('./explanations');
 const { renderMap, mapLocationCommand } = require('./conceptMap');
+const { registerConceptGutter } = require('./conceptGutter');
 
 const openMapCommand = 'implementationExplainer.openMap';
 const pickLineCommand = 'implementationExplainer.pickLineConcept';
@@ -9,32 +10,9 @@ function registerConceptEditor(vscode, context, analysis) {
   const { window, workspace, commands } = vscode;
   const status = window.createStatusBarItem('implementationExplainer.discovery', vscode.StatusBarAlignment.Right, 30);
   status.name = 'Implementation Explainer discovery';
-  const gutter = window.createTextEditorDecorationType({
-    gutterIconPath: vscode.Uri.joinPath(context.extensionUri, 'media', 'concept.svg'), gutterIconSize: 'contain'
-  });
+  const markedLines = registerConceptGutter(vscode, context, analysis);
   const panels = new Map();
-  const painted = new WeakMap();
-  const marks = new WeakMap();
   let activeReport;
-
-  function markers(report) {
-    if (!marks.has(report)) {
-      const starts = new Set(report.concepts.flatMap(concept => concept.instances.map(({ range }) => range.start.line)));
-      const lines = [...starts].sort((a, b) => a - b);
-      marks.set(report, {
-        numbers: lines.map(line => line + 1),
-        ranges: lines.map(line => new vscode.Range(line, 0, line, 0))
-      });
-    }
-    return marks.get(report);
-  }
-
-  function decorate(editor) {
-    const report = analysis.getReport(editor.document);
-    if (painted.get(editor) === report) return;
-    editor.setDecorations(gutter, report ? markers(report).ranges : []);
-    painted.set(editor, report);
-  }
 
   function updateStatus() {
     const document = window.activeTextEditor?.document;
@@ -42,7 +20,7 @@ function registerConceptEditor(vscode, context, analysis) {
     const report = state?.report;
     if (activeReport !== report) {
       activeReport = report;
-      void commands.executeCommand('setContext', 'implementationExplainer.markedLines', report ? markers(report).numbers : []);
+      void commands.executeCommand('setContext', 'implementationExplainer.markedLines', report ? markedLines(document) : []);
     }
     status.command = undefined;
     if (state?.phase) {
@@ -128,21 +106,18 @@ function registerConceptEditor(vscode, context, analysis) {
     if (choice) await navigate(editor.document, report, choice.range, choice.target.id, editor.viewColumn);
   }
 
-  context.subscriptions.push(status, gutter,
+  context.subscriptions.push(status,
     commands.registerCommand(openMapCommand, openMap),
     commands.registerCommand(mapLocationCommand, mapLocation),
     commands.registerCommand(pickLineCommand, pickLine),
     analysis.onDidChange(document => {
-      for (const editor of window.visibleTextEditors) if (editor.document === document) decorate(editor);
       if (document === window.activeTextEditor?.document) updateStatus();
       const view = panels.get(document);
       if (view) updateMap(document, view);
     }),
-    window.onDidChangeVisibleTextEditors(editors => editors.forEach(decorate)),
     window.onDidChangeActiveTextEditor(updateStatus),
     new vscode.Disposable(() => { for (const { panel } of panels.values()) panel.dispose(); })
   );
-  window.visibleTextEditors.forEach(decorate);
   updateStatus();
 }
 

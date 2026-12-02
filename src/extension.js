@@ -4,7 +4,7 @@ const { registerExplanations } = require('./explanations');
 const { registerConceptEditor } = require('./conceptEditor');
 
 function activate(context) {
-  const hint = new vscode.TreeItem('Right-click a marked line number to choose a concept');
+  const hint = new vscode.TreeItem('Click a comment icon in the gutter to choose a concept');
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('implementationExplainer.explorer', {
       getChildren: parent => parent ? [] : [hint],

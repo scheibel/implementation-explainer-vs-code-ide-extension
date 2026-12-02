@@ -5,13 +5,21 @@ const { registerExplanations } = require('../src/explanations');
 
 function fixture(t) {
   const uri = { toString: () => 'file:///sample.js' };
-  const document = { uri, languageId: 'javascript', version: 1, getText: () => 'const f = x => x;\nf(1);' };
+  let source = 'const f = x => x;\nf(1);';
+  const document = {
+    uri, languageId: 'javascript', version: 1,
+    getText(range) { return range ? source.slice(this.offsetAt(range.start), this.offsetAt(range.end)) : source; },
+    offsetAt({ line, character }) {
+      return source.split('\n').slice(0, line).reduce((offset, text) => offset + text.length + 1, character);
+    }
+  };
   const range = { start: { line: 0, character: 10 }, end: { line: 0, character: 16 } };
   const report = { documentUri: uri.toString(), documentVersion: 1, path: 'sample.js', concepts:
     ['lambda', 'callback'].map(id => ({ id, name: id, category: 'language', instances: [{ range }] })) };
   const commands = new Map();
   const listeners = {};
   const focus = [];
+  const reveals = [];
   const notices = [];
   const view = { webview: {}, onDidDispose() {} };
   const disposable = { dispose() {} };
@@ -26,12 +34,12 @@ function fixture(t) {
         }
       }
     },
-    MarkdownString: class {
-      value = '';
-      appendText(text) { this.value += text; }
-      appendMarkdown(text) { this.value += text; }
+    Range: class {
+      constructor(line, character, endLine, endCharacter) {
+        this.start = { line, character };
+        this.end = { line: endLine, character: endCharacter };
+      }
     },
-    Hover: class { constructor(contents) { this.contents = contents; } },
     Disposable: class { constructor(dispose) { this.dispose = dispose; } },
     Uri: { joinPath: () => uri },
     workspace: {
@@ -39,9 +47,10 @@ function fixture(t) {
       fs: { readFile: async () => Buffer.from('synthetic-secret') },
       onDidChangeTextDocument: listen('change'), onDidCloseTextDocument: listen('close')
     },
-    languages: { registerHoverProvider(_selector, provider) { return listen('hover')(provider); } },
     window: {
       registerWebviewViewProvider(_id, provider) { return listen('provider')(provider); },
+      visibleTextEditors: [{ document, viewColumn: 1 }],
+      async showTextDocument(doc, options) { reveals.push({ doc, ...options }); },
       activeTextEditor: { document, selection: { active: range.start } },
       showQuickPick: async choices => choices[1],
       showInformationMessage: message => notices.push(message)
@@ -54,26 +63,26 @@ function fixture(t) {
   t.mock.method(globalThis, 'fetch', (_url, options) => new Promise(resolve => {
     requests.push({
       body: JSON.parse(options.body), signal: options.signal,
-      finish(explanation = 'A function <value>.') {
+      finish(explanation = 'A function <value>.', rich = {}) {
         resolve({ ok: true, json: async () => ({ status: 'completed', output: [
-          { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({ explanation, walkthrough: 'Follow x through f.' }) }] }
+          { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({ explanation, walkthrough: 'Follow x through f.', table: null, diagram: null, related: [], ...rich }) }] }
         ] }) });
       },
       fail() { resolve({ ok: false, status: 429 }); }
     });
   }));
-  const hover = () => listeners.hover.provideHover(document, range.start).contents;
-  const links = () => [...hover().value.matchAll(/command:implementationExplainer\.explain\?([^)]*)/g)]
-    .map(match => JSON.parse(decodeURIComponent(match[1]))[0]);
-  return { document, report, range, view, focus, notices, requests, listeners, hover, links,
+  const target = (id, occurrence = range) => ({
+    uri: uri.toString(), version: report.documentVersion, id,
+    span: [occurrence.start.line, occurrence.start.character, occurrence.end.line, occurrence.end.character].join(',')
+  });
+  return { document, report, range, view, focus, notices, requests, listeners, target, reveals, setSource(text) { source = text; },
+    navigate: commands.get('implementationExplainer.navigateExplanation'),
     explain: commands.get('implementationExplainer.explain'), cancel: commands.get('implementationExplainer.cancelExplanation') };
 }
 
-test('hover is free, explicit selection shares one request, and the panel reuses cached text', async t => {
+test('explicit selection shares one request and the panel reuses cached text', async t => {
   const f = fixture(t);
-  const [lambda, callback] = f.links();
-  assert.deepEqual(f.hover().isTrusted, { enabledCommands: ['implementationExplainer.explain'] });
-  assert.deepEqual([lambda.id, callback.id], ['lambda', 'callback']);
+  const lambda = f.target('lambda');
   assert.equal(f.requests.length, 0);
   const one = f.explain(lambda);
   const duplicate = f.explain(lambda);
@@ -84,7 +93,7 @@ test('hover is free, explicit selection shares one request, and the panel reuses
   const { body } = f.requests[0];
   assert.equal(body.text.format.name, 'concept_explanation');
   assert.deepEqual(JSON.parse(body.input), { languageId: 'javascript', source: f.document.getText(),
-    concept: { id: 'lambda', name: 'lambda', category: 'language' }, range: f.range });
+    concept: { id: 'lambda', name: 'lambda', category: 'language' }, range: f.range, availableConcepts: [{ id: 'callback', name: 'callback', range: f.range }], relations: [] });
   f.requests[0].finish();
   await Promise.all([one, duplicate]);
   assert.match(f.view.webview.html, /A function &lt;value&gt;/);
@@ -101,7 +110,7 @@ test('hover is free, explicit selection shares one request, and the panel reuses
 
 test('cancellation, failed requests and edits cannot publish stale text or poison the cache', async t => {
   const f = fixture(t);
-  const [a, b] = f.links();
+  const a = f.target('lambda'), b = f.target('callback');
   const first = f.explain(a);
   await tick();
   const second = f.explain(b);
@@ -124,14 +133,14 @@ test('cancellation, failed requests and edits cannot publish stale text or poiso
   f.requests[3].finish();
   await success;
   f.document.version++;
-  f.document.getText = () => 'const f = x => x;\nf(2);';
+  f.setSource('const f = x => x;\nf(2);');
   f.listeners.change({ document: f.document, contentChanges: [{}] });
   assert.match(f.view.webview.html, /Source changed/);
   await f.explain(b);
   assert.equal(f.requests.length, 4);
   assert.match(f.notices[0], /occurrence has changed/);
   f.report.documentVersion = f.document.version;
-  const fresh = f.explain(f.links()[1]);
+  const fresh = f.explain(f.target('callback'));
   await tick();
   assert.equal(f.requests.length, 5);
   f.requests[4].finish('Current version');
@@ -141,18 +150,14 @@ test('cancellation, failed requests and edits cannot publish stale text or poiso
 
 test('two instances of one concept have separate explanations and edits cancel an in-flight walkthrough', async t => {
   const f = fixture(t);
-  f.document.getText = () => 'const a = x => x;\nconst b = x => -x;';
+  f.setSource('const a = x => x;\nconst b = x => -x;');
   const otherRange = { start: { line: 1, character: 10 }, end: { line: 1, character: 17 } };
   f.report.concepts[0].instances.push({ range: otherRange });
-  const original = f.explain(f.links()[0]);
+  const original = f.explain(f.target('lambda'));
   await tick();
   f.requests[0].finish('The identity function');
   await original;
-  assert.equal(f.listeners.hover.provideHover(f.document, otherRange.end), undefined);
-  const hover = f.listeners.hover.provideHover(f.document, otherRange.start);
-  const encoded = hover.contents.value.match(/command:implementationExplainer\.explain\?([^)]*)/)[1];
-  const [target] = JSON.parse(decodeURIComponent(encoded));
-  const second = f.explain(target);
+  const second = f.explain(f.target('lambda', otherRange));
   await tick();
   assert.equal(f.requests.length, 2);
   assert.deepEqual(JSON.parse(f.requests[1].body.input).range, otherRange);
@@ -163,4 +168,118 @@ test('two instances of one concept have separate explanations and edits cancel a
   await second;
   assert.match(f.view.webview.html, /Source changed/);
   assert.doesNotMatch(f.view.webview.html, /Old second occurrence/);
+});
+
+function actions(view) {
+  return [...view.webview.html.matchAll(/href="command:implementationExplainer\.navigateExplanation\?([^"]+)"/g)]
+    .map(match => JSON.parse(decodeURIComponent(match[1]))[0]);
+}
+
+test('rich explanations link verified concepts and breadcrumbs restore the exact root occurrence', async t => {
+  const f = fixture(t);
+  const root = { start: { line: 2, character: 10 }, end: { line: 2, character: 20 } };
+  const sibling = { start: { line: 3, character: 0 }, end: { line: 3, character: 6 } };
+  f.setSource('const f = x => x;\nf(1);\nconst g = x => x < 3;\nrun(g);');
+  f.report.concepts[0].instances.push({ range: root });
+  f.report.concepts[1].instances.push({ range: sibling });
+  const a = f.explain(f.target('lambda', root));
+  await tick();
+  const body = f.requests[0].body;
+  assert.ok(body.text.format.schema.required.includes('table'));
+  assert.ok(body.text.format.schema.required.includes('diagram'));
+  assert.deepEqual(JSON.parse(body.input).availableConcepts[0].range, sibling);
+  f.requests[0].finish('This function acts as a [[callback]].', {
+    table: { caption: 'Values passed to g', columns: ['Input', 'Result'], rows: [['2', 'true']] },
+    diagram: { caption: 'Control flow', steps: ['run(g)', 'g(2)', '2 < 3'] },
+    related: [{ id: 'callback', reason: 'run calls the supplied function.' }, { id: 'invented', reason: 'unverified' }]
+  });
+  await a;
+  const html = f.view.webview.html;
+  assert.match(html, /<pre><code>x =&gt; x &lt; 3<\/code>/);
+  assert.match(html, /<caption>Values passed to g<\/caption>/);
+  assert.match(html, /<td>true<\/td>/);
+  assert.match(html, /<svg role="img"/);
+  assert.match(html, /<figcaption>Control flow<\/figcaption>/);
+  assert.match(html, /2 &lt; 3/);
+  assert.match(html, /This function acts as a <a href="command:[^"]+">callback<\/a>/);
+  assert.doesNotMatch(html, /invented|unverified/);
+  assert.deepEqual(f.view.webview.options.enableCommandUris, ['implementationExplainer.navigateExplanation']);
+  const [next] = actions(f.view);
+  await f.navigate({ ...next, related: 'invented' });
+  assert.equal(f.requests.length, 1);
+  const b = f.navigate(next);
+  await tick();
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(JSON.parse(f.requests[1].body.input).range, sibling);
+  assert.deepEqual(f.reveals[0].selection.start, sibling.start);
+  assert.equal(f.reveals[0].viewColumn, 1);
+  const [back] = actions(f.view);
+  assert.equal(back.crumb, 0);
+  await f.navigate(back);
+  assert.ok(f.requests[1].signal.aborted);
+  f.requests[1].finish('A superseded drill-down');
+  await b;
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.reveals[1].selection.start, root.start);
+  assert.deepEqual(f.reveals[1].selection.end, root.end);
+  assert.match(f.view.webview.html, /This function acts/);
+  assert.doesNotMatch(f.view.webview.html, /Explanation history|superseded/);
+  await f.navigate(next);
+  assert.equal(f.requests.length, 2);
+});
+
+test('multi-level breadcrumbs, cached links, cycles, and stale source navigation', async t => {
+  const f = fixture(t);
+  f.report.concepts.push({ ...f.report.concepts[0], id: 'closure', name: 'Closure' });
+  async function complete(promise, related) {
+    await tick();
+    f.requests.at(-1).finish('Uses [[' + related + ']].', { related: [{ id: related, reason: 'Connected here.' }] });
+    await promise;
+  }
+  const go = id => f.navigate(actions(f.view).find(action => action.related === id));
+  await complete(f.explain(f.target('lambda')), 'callback');
+  await complete(go('callback'), 'closure');
+  await complete(go('closure'), 'lambda');
+  assert.deepEqual(actions(f.view).filter(a => 'crumb' in a).map(a => a.crumb), [0, 1]);
+  await go('lambda');
+  assert.doesNotMatch(f.view.webview.html, /Explanation history/);
+  await go('callback');
+  await go('closure');
+  assert.equal(f.requests.length, 3);
+  await f.navigate(actions(f.view).find(action => action.crumb === 1));
+  assert.match(f.view.webview.html, /<h1>callback<\/h1>/);
+  assert.equal(actions(f.view).filter(a => 'crumb' in a).length, 1);
+  const [old] = actions(f.view);
+  f.document.version++;
+  f.listeners.change({ document: f.document, contentChanges: [{}] });
+  assert.deepEqual(actions(f.view), []);
+  const visits = f.reveals.length;
+  await f.navigate(old);
+  assert.equal(f.reveals.length, visits);
+  assert.equal(f.requests.length, 3);
+});
+
+test('invalid optional visuals leave the explanation usable and an independent selection starts a new trail', async t => {
+  const f = fixture(t);
+  const a = f.explain(f.target('lambda'));
+  await tick();
+  f.requests[0].finish('See [[callback]].', {
+    table: { caption: 'Values', columns: ['Input', 'Output'], rows: [['incomplete']] },
+    diagram: { caption: 'One step', steps: ['only one'] },
+    related: [{ id: 'callback', reason: '<script>untrusted text</script>' }]
+  });
+  await a;
+  assert.match(f.view.webview.html, /&lt;script&gt;untrusted text&lt;\/script&gt;/);
+  assert.doesNotMatch(f.view.webview.html, /<table>|<svg|<script>/);
+  const b = f.navigate(actions(f.view)[0]);
+  await tick();
+  f.requests[1].finish();
+  await b;
+  const [oldCrumb] = actions(f.view);
+  assert.equal(oldCrumb.crumb, 0);
+  await f.explain(f.target('callback'));
+  assert.doesNotMatch(f.view.webview.html, /Explanation history/);
+  await f.navigate(oldCrumb);
+  assert.match(f.view.webview.html, /<h1>callback<\/h1>/);
+  assert.equal(f.requests.length, 2);
 });

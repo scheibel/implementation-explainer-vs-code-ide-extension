@@ -2,7 +2,7 @@ const { sourceToken } = require('./conceptAnalysis');
 const { comparePositions } = require('./conceptReport');
 const { explainOccurrence } = require('./terra');
 const { snapshotKey, SessionCache } = require('./sessionCache');
-const { registerExplanationView } = require('./explanationView');
+const { registerExplanationView, navigationCommand } = require('./explanationView');
 
 const explainCommand = 'implementationExplainer.explain';
 
@@ -24,35 +24,65 @@ function occurrenceChoices(report, matches) {
     }))).sort((a, b) => comparePositions(b.range.start, a.range.start) || comparePositions(a.range.end, b.range.end));
 }
 
+function editorRange(vscode, { start, end }) {
+  return new vscode.Range(start.line, start.character, end.line, end.character);
+}
+
+function relatedChoices(vscode, document, report, selectedId, selectedRange) {
+  const start = document.offsetAt(selectedRange.start), end = document.offsetAt(selectedRange.end);
+  const choices = new Map();
+  for (const { id, name, instances } of report.concepts) {
+    if (id === selectedId) continue;
+    let nearest;
+    let bestGap = Infinity;
+    let bestStart = Infinity;
+    for (const { range } of instances) {
+      const occurrence = editorRange(vscode, range);
+      const occurrenceStart = document.offsetAt(occurrence.start);
+      const occurrenceEnd = document.offsetAt(occurrence.end);
+      const gap = Math.max(start - occurrenceEnd, occurrenceStart - end, 0);
+      const distance = Math.abs(start - occurrenceStart);
+      if (gap < bestGap || (gap === bestGap && distance < bestStart)) {
+        nearest = range;
+        bestGap = gap;
+        bestStart = distance;
+      }
+    }
+    if (nearest) choices.set(id, { id, name, range: nearest });
+  }
+  return choices;
+}
+
 function registerExplanations(vscode, context, getReport) {
   const { window, workspace, commands } = vscode;
   const panel = registerExplanationView(vscode, context);
   const cache = new SessionCache(128);
   let pending;
   let selection;
+  let ancestors = [];
+  let page = 0;
 
   function display(next) {
     selection = next;
-    panel.show(next);
+    panel.show({ ...next, page, ancestors });
     void commands.executeCommand('setContext', 'implementationExplainer.explanationLoading', Boolean(pending));
   }
 
-  function stop(message) {
-    if (!pending) return;
-    pending.controller.abort();
+  function cancel(message, stale = false) {
+    pending?.controller.abort();
     pending = undefined;
-    display({ ...selection, message });
+    display({ ...selection, message, stale });
   }
 
-  async function generate(job, document, source, concept, range) {
+  async function generate(job, document, source, input) {
     try {
       const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(180_000)]);
       const token = await sourceToken(vscode, document, context.extensionUri, source);
       signal.throwIfAborted();
-      const result = await explainOccurrence({ token, signal, source, languageId: document.languageId, concept, range });
+      const result = await explainOccurrence({ token, signal, source, languageId: document.languageId, ...input });
       if (pending !== job) return;
-      if (document.version !== selection.version) {
-        stop('The source changed. Select a current occurrence to explain it.');
+      if (document.version !== selection.target.version) {
+        cancel('The source changed. Select a current occurrence to explain it.', true);
         return;
       }
       cache.set(job.key, result);
@@ -63,6 +93,43 @@ function registerExplanations(vscode, context, getReport) {
       pending = undefined;
       display({ ...selection, message: error.message + ' Select Explain to try again.' });
     }
+  }
+
+  async function openOccurrence(target, parents, revealSource, saved) {
+    const document = workspace.textDocuments.find(doc => doc.uri.toString() === target.uri);
+    const report = document && getReport(document);
+    const concept = report?.concepts.find(item => item.id === target.id);
+    const instance = concept?.instances.find(item => span(item.range) === target.span);
+    if (!instance || report.documentVersion !== target.version) {
+      void window.showInformationMessage('This occurrence has changed. Select a current concept in the editor.');
+      return;
+    }
+    const source = document.getText();
+    const key = JSON.stringify([snapshotKey(document, source), concept.id, target.span]);
+    const range = editorRange(vscode, instance.range);
+    const related = relatedChoices(vscode, document, report, concept.id, range);
+    const activeEditor = window.activeTextEditor;
+    const originColumn = revealSource ? selection.column : activeEditor?.document === document && activeEditor.viewColumn;
+    const column = originColumn || window.visibleTextEditors.find(editor => editor.document === document)?.viewColumn;
+    const info = { target, name: concept.name, location: report.path + ':' + formatRange(instance.range),
+      snippet: document.getText(range), related, column };
+    ancestors = parents;
+    page++;
+    if (pending?.key !== key) {
+      pending?.controller.abort();
+      pending = undefined;
+    }
+    const result = saved ?? cache.get(key);
+    if (!result && !pending) {
+      const { id, name, category } = concept;
+      const relations = (report.relations ?? []).filter(r => r.from === id || r.to === id);
+      pending = { key, controller: new AbortController() };
+      pending.done = generate(pending, document, source, { concept: { id, name, category }, range: instance.range,
+        availableConcepts: [...related.values()], relations });
+    }
+    display(result ? { ...info, result } : { ...info, message: 'Generating explanation…' });
+    const reveal = revealSource && window.showTextDocument(document, { viewColumn: column, selection: range, preserveFocus: true });
+    await Promise.all([pending?.done, reveal, panel.focus()]);
   }
 
   async function explain(target) {
@@ -78,67 +145,41 @@ function registerExplanations(vscode, context, getReport) {
       if (!choice) return;
       target = choice.target;
     }
-    // Resolve links against verified, current occurrences. A command argument never supplies source text.
-    const document = workspace.textDocuments.find(doc => doc.uri.toString() === target.uri);
-    const report = document && getReport(document);
-    const concept = report?.concepts.find(item => item.id === target.id);
-    const instance = concept?.instances.find(item => span(item.range) === target.span);
-    if (!instance || report.documentVersion !== target.version) {
-      void window.showInformationMessage('This occurrence has changed. Select a current concept in the editor.');
-      return;
+    return openOccurrence(target, [], false);
+  }
+
+  function navigate(action) {
+    if (!selection || selection.stale || action?.page !== page) return;
+    let index = action.crumb;
+    if (typeof action.related === 'string') {
+      const choice = selection.related.get(action.related);
+      if (!choice || !selection.result?.related.some(item => item.id === choice.id)) return;
+      const { uri, version } = selection.target;
+      const target = { uri, version, id: choice.id, span: span(choice.range) };
+      index = ancestors.findIndex(item => item.target.id === target.id && item.target.span === target.span);
+      if (index < 0) {
+        const { name, target: parent, result } = selection;
+        return openOccurrence(target, [...ancestors, { name, target: parent, result }], true);
+      }
     }
-    const source = document.getText();
-    const key = JSON.stringify([snapshotKey(document, source), concept.id, target.span]);
-    if (pending?.key === key) {
-      await Promise.all([pending.done, panel.focus()]);
-      return;
-    }
-    pending?.controller.abort();
-    pending = undefined;
-    const info = {
-      uri: target.uri, version: target.version, name: concept.name,
-      location: report.path + ':' + formatRange(instance.range)
-    };
-    const cached = cache.get(key);
-    if (cached) {
-      display({ ...info, result: cached });
-      await panel.focus();
-      return;
-    }
-    const job = { key, controller: new AbortController() };
-    pending = job;
-    display({ ...info, message: 'Generating explanation…' });
-    const { id, name, category } = concept;
-    job.done = generate(job, document, source, { id, name, category }, instance.range);
-    await Promise.all([panel.focus(), job.done]);
+    if (!Number.isInteger(index) || index < 0 || index >= ancestors.length) return;
+    const entry = ancestors[index];
+    return openOccurrence(entry.target, ancestors.slice(0, index), true, entry.result);
   }
 
   context.subscriptions.push(
     commands.registerCommand(explainCommand, explain),
-    commands.registerCommand('implementationExplainer.cancelExplanation', () => stop('Explanation canceled.')),
-    vscode.languages.registerHoverProvider([{ scheme: 'file' }, { scheme: 'vscode-remote' }], {
-      provideHover(document, position) {
-        const choices = choicesAt(getReport(document), position);
-        if (!choices.length) return;
-        const content = new vscode.MarkdownString();
-        content.isTrusted = { enabledCommands: [explainCommand] };
-        for (const { label, detail, target } of choices) {
-          const args = encodeURIComponent(JSON.stringify([target])).replace(/\(/g, '%28').replace(/\)/g, '%29');
-          const sharedName = choices.some(choice => choice.label === label && choice.target !== target);
-          content.appendText(sharedName ? label + ' (' + detail + ')' : label);
-          content.appendMarkdown(' · [Explain](command:' + explainCommand + '?' + args + ')\n\n');
-        }
-        return new vscode.Hover(content);
-      }
+    commands.registerCommand(navigationCommand, navigate),
+    commands.registerCommand('implementationExplainer.cancelExplanation', () => {
+      if (pending) cancel('Explanation canceled.');
     }),
     workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
-      if (!contentChanges.length || selection?.uri !== document.uri.toString() || selection.stale) return;
-      pending?.controller.abort();
-      pending = undefined;
-      display({ ...selection, stale: true, message: 'Source changed since this selection.' });
+      if (contentChanges.length && selection?.target.uri === document.uri.toString() && !selection.stale) {
+        cancel('Source changed since this selection.', true);
+      }
     }),
     workspace.onDidCloseTextDocument(document => {
-      if (selection?.uri === document.uri.toString()) stop('The source file was closed.');
+      if (selection?.target.uri === document.uri.toString()) cancel('The source file was closed.', true);
     }),
     new vscode.Disposable(() => { pending?.controller.abort(); pending = undefined; })
   );
@@ -150,8 +191,29 @@ function choicesAt(report, position) {
 }
 
 function choicesOnLine(report, line) {
-  return occurrenceChoices(report, ({ start, end }) =>
-    start.line <= line && (end.line > line || (end.line === line && end.character > 0)));
+  return occurrenceChoices(report, range => intersectsLine(range, line));
 }
 
-module.exports = { registerExplanations, choicesOnLine, span };
+function intersectsLine({ start, end }, line) {
+  return start.line <= line && (end.line > line || (end.line === line && end.character > 0));
+}
+
+function choicesByMarkedLine(report) {
+  const byLine = new Map();
+  const lines = [];
+  // Choices arrive in descending source order. Every later start line that
+  // a multiline occurrence could cover is already indexed.
+  for (const choice of occurrenceChoices(report, () => true)) {
+    const start = choice.range.start.line;
+    if (!byLine.has(start)) {
+      byLine.set(start, []);
+      lines.push(start);
+    }
+    for (let i = lines.length - 1; i >= 0 && intersectsLine(choice.range, lines[i]); i--) {
+      byLine.get(lines[i]).push(choice);
+    }
+  }
+  return byLine;
+}
+
+module.exports = { registerExplanations, choicesOnLine, choicesByMarkedLine, span };
