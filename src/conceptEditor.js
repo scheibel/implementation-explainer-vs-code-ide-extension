@@ -1,18 +1,22 @@
 const path = require('node:path');
 const { choicesOnLine, span } = require('./explanations');
 const { renderMap, mapLocationCommand } = require('./conceptMap');
+const { graphInput } = require('./mapPresentation');
+const { createLayoutCache } = require('./mapLayoutCache');
 const { registerConceptGutter } = require('./conceptGutter');
 
 const openMapCommand = 'implementationExplainer.openMap';
 const mapViewId = 'implementationExplainer.fileMap';
 const pickLineCommand = 'implementationExplainer.pickLineConcept';
 
-function registerConceptEditor(vscode, context, analysis, getProfile, onDidChangeExpertise) {
+function registerConceptEditor(vscode, context, analysis, getProfile, onDidChangeExpertise, demoCache) {
   const { window, commands } = vscode;
   const status = window.createStatusBarItem('implementationExplainer.discovery', vscode.StatusBarAlignment.Right, 30);
   status.name = 'Implementation Explainer discovery';
   const gutter = registerConceptGutter(vscode, context, analysis, getProfile);
+  const getLayout = createLayoutCache(demoCache);
   let mapView;
+  let layingOut = false;
   let activeLines;
 
   function updateStatus() {
@@ -54,6 +58,30 @@ function registerConceptEditor(vscode, context, analysis, getProfile, onDidChang
     mapView.report = report;
     mapView.message = message;
     mapView.webview.html = renderMap(report, message);
+    if (!layingOut) void prepareFigure();
+  }
+
+  async function prepareFigure() {
+    const current = mapView;
+    const report = current?.report;
+    if (!report?.concepts.length) return;
+    layingOut = true;
+    let figure;
+    try {
+      const input = graphInput(report);
+      figure = { input, drawing: await getLayout(input) };
+    } catch {
+      figure = { failed: true };
+    } finally {
+      layingOut = false;
+    }
+    if (mapView !== current || current.report !== report) {
+      return prepareFigure();
+    }
+    const document = window.activeTextEditor?.document;
+    if (document && analysis.getReport(document) === report) {
+      current.webview.html = renderMap(report, undefined, figure);
+    }
   }
 
   function openMap(uri, version) {
@@ -111,7 +139,7 @@ function registerConceptEditor(vscode, context, analysis, getProfile, onDidChang
       resolveWebviewView(view) {
         const current = { webview: view.webview };
         mapView = current;
-        view.webview.options = { enableScripts: false, enableCommandUris: [mapLocationCommand], localResourceRoots: [] };
+        view.webview.options = { enableScripts: true, enableCommandUris: [mapLocationCommand], localResourceRoots: [] };
         view.onDidDispose(() => { if (mapView === current) mapView = undefined; });
         updateMap();
       }

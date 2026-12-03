@@ -7,9 +7,13 @@ Implementation Explainer discovers concepts in opened source files with GPT-6.1 
 1. Open this folder in desktop VS Code 1.106 or later and run **npm ci** with Node.js 20.3 or later to install ast-grep for your platform.
 2. Put the paid OpenAI API key on one line in **OpenAPI-token.secret** in the analyzed workspace folder or the extension folder. A workspace key takes precedence. The file is excluded from Git and extension packages.
 3. Select **Run Implementation Explainer** in **Run and Debug** and press **F5**.
-4. Open a source file. The status bar shows discovery progress, then the number of distinct concepts. Click the count or run **Implementation Explainer: Open File Concept Map** to focus **File Concept Map** in the **Secondary Side Bar**. The map follows the active source file.
+4. Open a source file. The status bar shows discovery progress, then the number of distinct concepts. Click the count or run **Implementation Explainer: Open File Concept Map** to focus **Concepts** in the **Secondary Side Bar**. The map follows the active source file.
 5. The map groups concepts under **Programming languages**, **Programming theory**, **Domain knowledge**, and **Project-specific technologies**. Expand or collapse an area, or select a concept to jump to its first occurrence and open its explanation. Concepts appear in source order within each area. **Unassigned** holds concepts whose report has no recognized area.
-   When the file has evidenced relationships, choose **Relationships** to explore the directed graph and follow a connection to its source line. Dashed links can cross other links. Choose **Expertise areas** to return to the hierarchy.
+   Choose **Relationships** to see a treemap of the file. Each labeled rectangle contains the concepts for one expertise area. Every concept has a visible card, including concepts with no relationships. Select a card to open its explanation at the first source occurrence.
+
+   The map packs cards in source order within each area. It then routes the labeled arrows through the gaps between cards. Changing only the relationships keeps the cards in place. Dashed arrows mark routes that meet or cross another route.
+
+   The graph fits the available width and height as you resize or maximize the Secondary Side Bar. Scroll over the graph to zoom at the pointer and drag to pan. With the diagram focused, use **+** and **−** to zoom, the arrow keys to pan, and **Home** to show the whole graph. The toolbar also offers zoom and **Reset view**. Expand **Relationships** below the figure to see the full phrases and jump to their evidence lines.
 6. Left-click the **comment bubble in the editor gutter** to expand the concepts on that line. Select a concept name to open its explanation in the Secondary Side Bar. Each name includes its source range so you can distinguish repeated occurrences. Click the bubble again to collapse the list. Keyboard users can run **Choose Concept on This Line…** or **Explain Concept at Cursor** from the Command Palette.
 
 7. In the **Secondary Side Bar**, read the walkthrough beside its source snippet. A worked example can include a value table or a flow diagram. Follow a linked concept name to explore its occurrence in the file. Select an earlier name in the breadcrumb trail to return to its explanation and exact source selection.
@@ -58,7 +62,7 @@ Discovery assigns each concept a difficulty and an expertise area using the sour
 
 Open **Explainer Profile → Demo mode settings** and enable **Implementation Explainer: Demo Mode** (`implementationExplainer.demoMode`). The boolean defaults to `false`.
 
-To rehearse, open the demo file and select the occurrences you plan to explain. Repeat those selections for each expertise profile you plan to show. Discovery is shared across profiles. Enabling demo mode also saves completed results still in the current session’s caches.
+To rehearse, open the demo file and select the occurrences you plan to explain. Repeat those selections for each expertise profile you plan to show. Discovery is shared across profiles. Open the file map during rehearsal to cache its layout. Enabling demo mode also saves completed results still in the current session’s caches.
 
 On the next run, open the same workspace and file. Matching reports and explanations load from VS Code’s local workspace storage before credential lookup, so a rehearsed demo can run offline. Changed source, request settings, explanation context, or expertise can require a live request. Turning demo mode off resumes session-only caching and keeps the saved entries for a later demo.
 

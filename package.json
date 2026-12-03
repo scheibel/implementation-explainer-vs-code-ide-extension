@@ -27,7 +27,7 @@
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "description": "Save discovery results and explanations in workspace storage for reuse across demo sessions. Explanations are cached separately for each expertise profile."
+          "description": "Save discovery results, concept map layouts, and explanations in workspace storage for reuse across demo sessions. Explanations are cached separately for each expertise profile."
         }
       }
     },
@@ -62,7 +62,7 @@
       ],
       "implementation-explainer": [
         { "id": "implementationExplainer.explanation", "name": "Explanation", "type": "webview" },
-        { "id": "implementationExplainer.fileMap", "name": "File Concept Map", "type": "webview", "visibility": "collapsed" }
+        { "id": "implementationExplainer.fileMap", "name": "Concepts", "type": "webview", "visibility": "collapsed" }
       ],
       "explorer": [
         {

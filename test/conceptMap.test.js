@@ -1,7 +1,11 @@
 const { test } = require('node:test');
+const { EventEmitter, once } = require('node:events');
 const assert = require('node:assert/strict');
 const { buildReport } = require('../src/conceptReport');
-const { layoutMap, renderMap, mapLocationCommand } = require('../src/conceptMap');
+const { renderMap, mapLocationCommand } = require('../src/conceptMap');
+const { layoutMap, nodeWidth, nodeHeight, columnPitch, rowPitch } = require('../src/mapLayout');
+const { graphInput } = require('../src/mapPresentation');
+const { createLayoutCache } = require('../src/mapLayoutCache');
 const { registerConceptEditor } = require('../src/conceptEditor');
 const { createProfileStore } = require('../src/profile');
 
@@ -32,7 +36,7 @@ test('the hierarchy groups each concept by its reported expertise area, includin
     ['Project-specific technologies (1)', ['react']],
     ['Unassigned (2)', ['unknown', 'old']]
   ]);
-  assert.doesNotMatch(html, /type="radio"/);
+  assert.match(html, /id="relations"/);
   assert.ok(mapTargets(html).every(link => link.uri === report.documentUri && link.version === 5));
   const sparse = renderMap({ ...report, concepts: [report.concepts[0]] });
   assert.doesNotMatch(sparse, /Programming languages|Domain knowledge|Unassigned/);
@@ -50,27 +54,138 @@ test('relations require verified endpoints and an exact quote, and duplicates me
     evidence: { path: 'a.js', range: range(1, 0, 10) } }]);
 });
 
-test('layout keeps a crossing-free connected backbone, routes a nonplanar graph, and retains isolated nodes', () => {
-  const concepts = ['a', 'b', 'c', 'd', 'e', 'isolated'].map(concept);
-  const relations = [];
-  for (let i = 0; i < 5; i++) {
-    for (let j = i + 1; j < 5; j++) relations.push({ from: concepts[i].id, to: concepts[j].id });
+function completeGraph(n) {
+  const edges = [];
+  for (let from = 0; from < n; from++) {
+    for (let to = from + 1; to < n; to++) edges.push({ from, to, verb: 'feeds' });
   }
-  relations.push({ from: 'b', to: 'a' });
-  const result = layoutMap(concepts, relations);
-  assert.deepEqual(layoutMap(concepts, relations), result);
-  assert.equal(result.nodes.length, 6);
-  assert.equal(result.edges.length, 10);
-  assert.equal(result.edges.flatMap(edge => edge.relations).length, relations.length);
-  assert.equal(result.edges.filter(e => e.tree && !e.crossing).length, 4);
-  assert.ok(result.edges.some(e => e.crossing));
-  const planar = result.edges.filter(e => !e.crossing);
-  for (const a of planar) {
-    for (const b of planar.filter(b => b.side === a.side)) {
-      assert.ok(!(a.low < b.low && b.low < a.high && a.high < b.high));
+  return { nodes: Array.from({ length: n + 1 }, (_, i) => ({ label: String(i) })), edges };
+}
+
+function crosses(a, b, c, d) {
+  const side = (p, q, r) => Math.sign((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x));
+  return side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0;
+}
+
+function intersectsBox(a, b, rect) {
+  return Math.min(a.x, b.x) < rect.x + rect.width && Math.max(a.x, b.x) > rect.x &&
+    Math.min(a.y, b.y) < rect.y + rect.height && Math.max(a.y, b.y) > rect.y;
+}
+
+test('node packing is compact, deterministic and independent of the relationships', () => {
+  const nodes = Array.from({ length: 19 }, (_, i) => ({ area: i < 10 ? 'programmingTheory' :
+    i < 16 ? 'programmingLanguages' : i < 18 ? 'domainKnowledge' : 'unassigned' }));
+  const bare = layoutMap({ nodes, edges: [] });
+  const input = { nodes, edges: [{ from: 18, to: 0, verb: 'uses' }, { from: 4, to: 5, verb: 'stores' }] };
+  const full = layoutMap(input);
+  assert.deepEqual(full.nodes, bare.nodes);
+  assert.deepEqual(full.regions, bare.regions);
+  assert.deepEqual(full, layoutMap(input));
+  assert.equal(full.nodes.length, nodes.length);
+  assert.equal(nodeWidth / nodeHeight, 2);
+  assert.equal(columnPitch - nodeWidth, rowPitch - nodeHeight);
+  assert.ok(full.width * full.height <= 1.4 * nodes.length * columnPitch * rowPitch);
+  assert.equal(new Set(full.nodes.map(p => p.x + ',' + p.y)).size, nodes.length);
+  for (const [i, region] of full.regions.entries()) {
+    for (const other of full.regions.slice(i + 1)) {
+      assert.ok(region.x + region.width <= other.x || other.x + other.width <= region.x ||
+        region.y + region.height <= other.y || other.y + other.height <= region.y);
+    }
+    for (const index of region.indices) {
+      const p = full.nodes[index];
+      assert.equal(nodes[index].area, region.area);
+      assert.equal((p.x - columnPitch / 2) % columnPitch, 0);
+      assert.equal((p.y - rowPitch / 2) % rowPitch, 0);
+      assert.ok(p.x - nodeWidth / 2 > region.x && p.x + nodeWidth / 2 < region.x + region.width);
+      assert.ok(p.y - nodeHeight / 2 > region.heading.y + region.heading.height &&
+        p.y + nodeHeight / 2 < region.y + region.height);
     }
   }
-  assert.ok(layoutMap(concepts, relations.slice(0, 4)).edges.every(edge => !edge.crossing));
+});
+
+test('directed routes attach to their cards and avoid all cards and region headings in the fixed packing', () => {
+  const input = completeGraph(5);
+  input.nodes.forEach((n, i) => { n.area = i < 3 ? 'domainKnowledge' : 'programmingTheory'; });
+  input.edges.push({ from: 1, to: 0, verb: 'stores' }, { from: 0, to: 1, verb: 'uses' });
+  const result = layoutMap(input);
+  const obstacles = [...result.nodes.map(p => ({ x: p.x - nodeWidth / 2, y: p.y - nodeHeight / 2,
+    width: nodeWidth, height: nodeHeight })), ...result.regions.map(r => r.heading)];
+  function atBorder(p, node) {
+    return Math.max(Math.abs(p.x - node.x) / (nodeWidth / 2), Math.abs(p.y - node.y) / (nodeHeight / 2)) === 1;
+  }
+  assert.equal(result.edges.length, input.edges.length);
+  assert.ok(result.edges.some(e => e.crossing));
+  for (const [i, edge] of result.edges.entries()) {
+    assert.ok(atBorder(edge.points[0], result.nodes[input.edges[i].from]));
+    assert.ok(atBorder(edge.points.at(-1), result.nodes[input.edges[i].to]));
+    assert.ok(obstacles.every(r => !intersectsBox(edge.label, edge.label, r)));
+    for (let j = 1; j < edge.points.length; j++) {
+      const a = edge.points[j - 1], b = edge.points[j];
+      assert.ok(a.x === b.x || a.y === b.y);
+      assert.ok(obstacles.every(r => !intersectsBox(a, b, r)));
+      for (const other of result.edges.slice(0, i)) {
+        if (!edge.crossing) assert.ok(other.points.slice(1).every((d, k) => !crosses(a, b, other.points[k], d)));
+      }
+    }
+  }
+  assert.notDeepEqual(result.edges[0].points, result.edges.at(-1).points);
+  assert.notDeepEqual(result.edges[0].points, [...result.edges.at(-2).points].reverse());
+});
+
+test('every concept has its own source link inside a visible expertise region, including aliases and isolated nodes', () => {
+  const items = ['binding', 'closure', 'storage', 'cache', 'domain', 'legacy', 'unknown'].map(concept);
+  for (const c of items.slice(0, 2)) c.expertiseArea = 'programmingLanguages';
+  items[2].name = items[3].name = 'Store';
+  items[4].expertiseArea = 'domainKnowledge';
+  items[5].expertiseArea = null;
+  items[6].expertiseArea = 'older-area';
+  const pairs = [[0, 1, 'captures a value'], [0, 2, 'uses'], [1, 2, 'uses'], [2, 0, 'feeds'], [2, 0, 'feeds']];
+  const report = { path: 'example.js', documentVersion: 1, documentUri: 'file:///example.js', concepts: items,
+    relations: pairs.map(([a, b, label], i) => ({ from: items[a].id, to: items[b].id, label, evidence: { range: range(i) } })) };
+  for (const relations of [report.relations, []]) {
+    const current = { ...report, relations };
+    const input = graphInput(current), drawing = layoutMap(input);
+    assert.deepEqual(input.nodes.map(n => n.id), items.map(c => c.id));
+    const html = renderMap(current, undefined, { input, drawing });
+    const graph = html.split('<section class="relations"')[1];
+    const groups = [...graph.matchAll(/<g role="group" aria-label="([^"]+)">(.*?)<\/g>/gs)];
+    assert.deepEqual(groups.map(([, title, cards]) => [title, mapTargets(cards).map(t => t.id)]), [
+      ['Programming languages', ['binding', 'closure']], ['Programming theory', ['storage', 'cache']],
+      ['Domain knowledge', ['domain']], ['Unassigned', ['legacy', 'unknown']]
+    ]);
+    assert.equal((graph.match(/class="region /g) ?? []).length, 4);
+    assert.doesNotMatch(html, /Expand all|Collapse all|group-card|Fit to pane/i);
+    assert.equal(mapTargets(graph).filter(t => t.range).length, relations.length);
+    assert.equal(drawing.edges.length, relations.length ? 4 : 0);
+    if (relations.length) assert.match(graph, /class="verb"[^>]*>captures</);
+    const nonce = html.match(/<script nonce="([^"]+)">/)?.[1];
+    assert.ok(nonce && html.includes("script-src 'nonce-" + nonce + "'"));
+  }
+});
+
+test('layouts share pending work, survive line moves and demo replay, and rebuild for changed verbs', async () => {
+  const input = completeGraph(3), entries = new Map(), writes = [];
+  const demo = { track() {}, save(kind, key, value) { writes.push(kind); entries.set(key, JSON.stringify(value)); },
+    async read(kind, key) { return entries.has(key) ? JSON.parse(entries.get(key)) : undefined; } };
+  let builds = 0;
+  const build = graph => { builds++; return layoutMap(graph); };
+  const get = createLayoutCache(demo, build);
+  const [first, second] = await Promise.all([get(input), get(structuredClone(input))]);
+  assert.equal(first, second);
+  assert.equal(await get(input), first);
+  const replay = createLayoutCache(demo, build);
+  assert.deepEqual(await replay(input), first);
+  assert.equal(builds, 1);
+  input.edges[0].verb = 'derives';
+  await replay(input);
+  assert.equal(builds, 2);
+  assert.deepEqual(writes, ['map-layout-v3', 'map-layout-v3']);
+  const f = fixture();
+  const moved = { ...f.report, documentVersion: 4, relations: f.report.relations.map(r => ({ ...r, evidence: {range: range(9)} })) };
+  assert.deepEqual(graphInput(moved), graphInput(f.report));
+  const html = renderMap(moved, undefined, { input: graphInput(moved), drawing: await layoutMap(graphInput(f.report)) });
+  assert.ok(mapTargets(html).every(t => t.version === 4));
+  assert.deepEqual(mapTargets(html).find(t => t.from).range, range(9));
 });
 
 function fixture() {
@@ -92,7 +207,18 @@ function fixture() {
   const status = { ...disposable, show() { this.visible = true; }, hide() { this.visible = false; } };
   const viewId = 'implementationExplainer.fileMap';
   const providers = new Map();
-  const view = { webview: {}, onDidDispose(fn) { this.dispose = fn; } };
+  const rendered = new EventEmitter();
+  let webviewHtml;
+  const view = { webview: { get html() { return webviewHtml; }, set html(value) {
+    webviewHtml = value;
+    if (value.includes('<svg class="plot"') || value.includes('could not be drawn')) rendered.emit('figure');
+  } }, onDidDispose(fn) { this.dispose = fn; } };
+  async function waitForFigure() {
+    if (!webviewHtml?.includes('<svg class="plot"')) {
+      await once(rendered, 'figure', { signal: AbortSignal.timeout(5000) });
+    }
+    assert.match(webviewHtml, /<svg class="plot"/);
+  }
   const commands = new Map(), executed = [], selections = [], markers = [];
   const decorations = new Map();
   const editor = { document, viewColumn: 1, setDecorations(type, ranges) { decorations.set(type.icon, ranges.map(r => r.start.line)); },
@@ -133,7 +259,7 @@ function fixture() {
   registerConceptEditor(vscode, { subscriptions: [], extensionUri: uri }, analysis, profile.get,
     fn => { expertiseChanged = fn; return disposable; });
   return { uri, document, report, state, states, analysis, status, providers, view, viewId, commands, executed, selections, markers, editor, window,
-    workspace, decorations, profile };
+    workspace, decorations, profile, waitForFigure };
 }
 
 test('discovery count opens a local map, node links reveal the first instance, and stale links expire', async () => {
@@ -155,17 +281,20 @@ test('discovery count opens a local map, node links reveal the first instance, a
   assert.ok(viewsContainers.secondarySidebar.some(container =>
     views[container.id].some(view => view.id === f.viewId && view.type === 'webview') &&
     views[container.id].some(view => view.id === 'implementationExplainer.explanation')));
-  assert.deepEqual(f.view.webview.options, { enableScripts: false, enableCommandUris: [mapLocationCommand], localResourceRoots: [] });
+  assert.deepEqual(f.view.webview.options, { enableScripts: true, enableCommandUris: [mapLocationCommand], localResourceRoots: [] });
+  await f.waitForFigure();
   const html = f.view.webview.html;
   assert.match(html, /A &lt;value&gt;/);
   assert.match(html, /name="layout" checked>Expertise areas/);
   const [hierarchy, relationships] = html.split('<section class="relations"');
-  const links = mapTargets(hierarchy);
+  const links = mapTargets(hierarchy).filter(t => t.id);
   assert.deepEqual(links.map(link => link.id), ['a', 'b']);
   const graphLinks = mapTargets(relationships);
-  assert.deepEqual(graphLinks.filter(link => link.id), links);
   const click = f.commands.get(mapLocationCommand);
-  await click(links.find(link => link.id === 'a'));
+  const conceptLinks = graphLinks.filter(link => link.id);
+  assert.deepEqual(conceptLinks, links);
+  assert.equal(f.selections.length, 0);
+  await click(conceptLinks.find(link => link.id === 'a'));
   assert.deepEqual(f.selections[0].start, range(1).start);
   assert.deepEqual(f.executed.at(-1), ['implementationExplainer.explain',
     { uri: f.report.documentUri, version: 3, id: 'a', span: '1,0,1,5' }]);
@@ -204,6 +333,8 @@ test('the sidebar map follows the active file and rejects links from a previous 
   f.window.activeChanged();
   assert.match(f.view.webview.html, /<h1>b\.js<\/h1>/);
   f.analysis.changed(f.document);
+  await f.waitForFigure();
+  assert.ok(mapTargets(f.view.webview.html).every(link => link.uri === report.documentUri));
   assert.match(f.view.webview.html, /<h1>b\.js<\/h1>/);
   await click(link);
   assert.equal(f.selections.length, 0);

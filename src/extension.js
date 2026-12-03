@@ -23,7 +23,7 @@ function activate(context) {
   demoCache = registerDemoCache(vscode, context);
   const analysis = registerConceptAnalysis(vscode, context, profile.get, demoCache);
   registerExplanations(vscode, context, analysis.getReport, profile.get, demoCache);
-  registerConceptEditor(vscode, context, analysis, profile.get, expertiseChanges.event);
+  registerConceptEditor(vscode, context, analysis, profile.get, expertiseChanges.event, demoCache);
 }
 
 function deactivate() { return demoCache?.flush(); }
